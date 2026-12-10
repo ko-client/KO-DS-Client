@@ -1,0 +1,30 @@
+{
+	"type": "build_profile",
+	"disabled_classes": [
+		"AnimationTree",
+		"CPUParticles2D",
+		"CodeEdit",
+		"Decal",
+		"DirectionalLight2D",
+		"FileDialog",
+		"FogVolume",
+		"GPUParticles2D",
+		"GraphEdit",
+		"HSplitContainer",
+		"Light2D",
+		"LightmapGI",
+		"MenuBar",
+		"OccluderInstance3D",
+		"Path2D",
+		"Path3D",
+		"PointLight2D",
+		"Skeleton2D",
+		"SplitContainer",
+		"TileMap",
+		"TileMapLayer",
+		"Tree",
+		"VSplitContainer",
+		"VideoStreamPlayer",
+		"VoxelGI"
+	]
+}

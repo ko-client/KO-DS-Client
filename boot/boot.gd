@@ -111,16 +111,52 @@ func _try_software_renderer_fallback() -> bool:
 		return false
 	if RenderingServer.get_current_rendering_method() == "gl_compatibility":
 		return false
-	var adapter := RenderingServer.get_video_adapter_name()
+	var adapter_lower := RenderingServer.get_video_adapter_name().to_lower()
+	var adapter_type := RenderingServer.get_video_adapter_type()
 	var is_software := (
-		RenderingServer.get_video_adapter_type() == RenderingDevice.DEVICE_TYPE_CPU
-		or adapter.to_lower().contains("basic render driver")
+		adapter_type == RenderingDevice.DEVICE_TYPE_CPU
+		or adapter_lower.contains("basic render driver")
 	)
-	if not is_software:
+	if is_software:
+		OS.set_restart_on_exit(true, PackedStringArray(["--rendering-method", "gl_compatibility"]))
+		get_tree().quit(0)
+		return true
+	if _is_amd_igpu(adapter_lower, adapter_type) and not OS.get_cmdline_user_args().has("--amd-gl-restarted"):
+		OS.set_restart_on_exit(true, PackedStringArray(["--rendering-method", "gl_compatibility", "--", "--amd-gl-restarted"]))
+		get_tree().quit(0)
+		return true
+	return false
+
+
+func _is_amd_igpu(adapter_lower: String, adapter_type: RenderingDevice.DeviceType) -> bool:
+	if not (adapter_lower.contains("amd") or adapter_lower.contains("radeon") or adapter_lower.contains("vega")):
 		return false
-	OS.set_restart_on_exit(true, PackedStringArray(["--rendering-method", "gl_compatibility"]))
-	get_tree().quit(0)
-	return true
+	if (
+		adapter_lower.contains(" rx ")
+		or adapter_lower.contains("radeon pro")
+		or adapter_lower.contains(" xt")
+		or adapter_lower.contains(" xtx")
+		or adapter_lower.contains("frontier")
+	):
+		return false
+	if adapter_type == RenderingDevice.DEVICE_TYPE_INTEGRATED_GPU:
+		return true
+	for token in [
+		"radeon(tm) graphics",
+		"radeon graphics",
+		"vega",
+		"610m",
+		"660m",
+		"680m",
+		"740m",
+		"760m",
+		"780m",
+		"880m",
+		"890m",
+	]:
+		if adapter_lower.contains(token):
+			return true
+	return false
 
 
 func _on_check_started() -> void:
@@ -183,7 +219,10 @@ func _on_update_completed(needs_restart: bool, version: String) -> void:
 	if needs_restart:
 		_show_status("Installing update...")
 		_footer_label.text = "Restarting KO Client..."
-		OS.set_restart_on_exit(true)
+		if RenderingServer.get_current_rendering_method() == "gl_compatibility":
+			OS.set_restart_on_exit(true, PackedStringArray(["--rendering-method", "gl_compatibility"]))
+		else:
+			OS.set_restart_on_exit(true)
 		get_tree().quit(0)
 		return
 

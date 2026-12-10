@@ -64,7 +64,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:\godot-custom-template
-          key: godot-custom-tpl-win-v6-${{ env.GODOT_VERSION }}-${{ hashFiles('build_template/custom.py') }}
+          key: godot-custom-tpl-win-v7-${{ env.GODOT_VERSION }}-${{ hashFiles('build_template/custom.py') }}-${{ hashFiles('build_template/ko_build_profile.json') }}-${{ hashFiles('build_template/patches/*.patch') }}
 
       - name: Cache D3D12 build dependencies (Mesa NIR + Agility SDK)
         id: d3d12-cache
@@ -98,6 +98,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
 
           $customPy = (Resolve-Path 'build_template\custom.py').Path
+          $buildProfile = (Resolve-Path 'build_template\ko_build_profile.json').Path
+          $patchFiles = @(Get-ChildItem -Path 'build_template\patches' -Filter '*.patch' | Sort-Object Name)
+          if ($patchFiles.Count -eq 0) { throw 'No patch files found in build_template\patches' }
           $mingwBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" 'ucrt64\bin'
           if (-not (Test-Path (Join-Path $mingwBin 'gcc.exe'))) { throw "UCRT64 GCC not found in $mingwBin" }
           $env:PATH = "$mingwBin;$env:PATH"
@@ -106,8 +109,13 @@ jobs:
           python -m pip --disable-pip-version-check install --upgrade scons
           if (Test-Path 'C:\godot-src') { Remove-Item -Path 'C:\godot-src' -Recurse -Force }
           git clone --depth 1 --branch "$($env:GODOT_VERSION)-$($env:GODOT_STATUS)" https://github.com/godotengine/godot.git C:\godot-src
+          foreach ($p in $patchFiles) {
+            Write-Host "Applying patch: $($p.Name)"
+            git -C 'C:\godot-src' apply --whitespace=nowarn $p.FullName
+          }
 
           Copy-Item -Path $customPy -Destination 'C:\godot-src\custom.py' -Force
+          Copy-Item -Path $buildProfile -Destination 'C:\godot-src\ko_build_profile.json' -Force
 
           $d3d12Dir = 'C:\godot-d3d12'
           $mesaDir = Join-Path $d3d12Dir 'mesa'
@@ -129,7 +137,7 @@ jobs:
 
           Push-Location 'C:\godot-src'
           try {
-            scons d3d12=yes angle=no winrt=no use_mingw=yes "mesa_libs=$mesaDir" "agility_sdk_path=$agilityDir" "-j$($env:NUMBER_OF_PROCESSORS)"
+            scons d3d12=yes angle=no winrt=no use_mingw=yes build_profile=ko_build_profile.json "mesa_libs=$mesaDir" "agility_sdk_path=$agilityDir" "-j$($env:NUMBER_OF_PROCESSORS)"
           } finally {
             Pop-Location
           }
@@ -139,6 +147,9 @@ jobs:
           if (-not $builtExe -or $builtExe.Length -lt 5MB) { throw "Valid compiled template executable not found in C:\godot-src\bin" }
           & strip $builtExe.FullName
           Copy-Item -Path $builtExe.FullName -Destination 'C:\godot-custom-template\windows_release_x86_64.exe' -Force
+          $agilityDll = Join-Path $agilityDir 'build\native\bin\x64\D3D12Core.dll'
+          if (-not (Test-Path $agilityDll)) { throw "Agility SDK D3D12Core.dll not found at $agilityDll" }
+          Copy-Item -Path $agilityDll -Destination 'C:\godot-custom-template\D3D12Core.dll' -Force
 
       - name: Install custom export template
         shell: pwsh
@@ -152,6 +163,10 @@ jobs:
           Copy-Item -Path $src -Destination $dst -Force
           $sizeMB = [math]::Round((Get-Item $dst).Length / 1MB, 2)
           Write-Host "Using custom export template: $sizeMB MB"
+          $agilityCached = 'C:\godot-custom-template\D3D12Core.dll'
+          if (Test-Path $agilityCached) {
+            Copy-Item -Path $agilityCached -Destination (Join-Path $tplDir 'D3D12Core.x86_64.dll') -Force
+          }
 
       - name: Import, check, and export Windows release
         shell: pwsh
@@ -180,9 +195,17 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
           Copy-Item -Path 'build\KO-Client.exe' -Destination $stage -Force
-          if (Test-Path -Path 'build\D3D12Core.dll') {
-            Copy-Item -Path 'build\D3D12Core.dll' -Destination $stage -Force
+          $agilitySrc = if (Test-Path -Path 'build\D3D12Core.dll') {
+            'build\D3D12Core.dll'
+          } elseif (Test-Path -Path 'C:\godot-custom-template\D3D12Core.dll') {
+            'C:\godot-custom-template\D3D12Core.dll'
+          } else {
+            ''
           }
+          if (-not $agilitySrc) {
+            throw 'Agility SDK D3D12Core.dll not found in build\ or C:\godot-custom-template\'
+          }
+          Copy-Item -Path $agilitySrc -Destination (Join-Path $stage 'D3D12Core.dll') -Force
           $zipFull = Join-Path (Resolve-Path 'build').Path 'KO-Client.zip'
           if (Test-Path -Path $zipFull) { Remove-Item -Path $zipFull -Force }
           Push-Location 'build\stage'

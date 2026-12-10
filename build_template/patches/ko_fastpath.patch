@@ -1,0 +1,1588 @@
+diff --git a/SConstruct b/SConstruct
+index d8d9301..a51bb81 100644
+--- a/SConstruct
++++ b/SConstruct
+@@ -268,6 +268,7 @@ opts.Add(BoolVariable("disable_physics_3d", "Disable 3D physics nodes and server
+ opts.Add(BoolVariable("disable_navigation_2d", "Disable 2D navigation features", False))
+ opts.Add(BoolVariable("disable_navigation_3d", "Disable 3D navigation features", False))
+ opts.Add(BoolVariable("disable_xr", "Disable XR nodes and server", False))
++opts.Add(BoolVariable("disable_forward_clustered", "Disable Forward+ (Clustered) renderer for Mobile-only builds", False))
+ opts.Add(BoolVariable("disable_overrides", "Disable project settings overrides (override.cfg)", False))
+ opts.Add(
+     BoolVariable(
+@@ -1062,6 +1063,7 @@ if env.editor_build:
+         "disable_physics_3d",
+         "disable_navigation_2d",
+         "disable_navigation_3d",
++        "disable_forward_clustered",
+     ]:
+         if env[disable_opt]:
+             unsupported_opts.append(disable_opt)
+@@ -1090,6 +1092,8 @@ if env["disable_navigation_3d"]:
+     env.Append(CPPDEFINES=["NAVIGATION_3D_DISABLED"])
+ if env["disable_xr"]:
+     env.Append(CPPDEFINES=["XR_DISABLED"])
++if env["disable_forward_clustered"]:
++    env.Append(CPPDEFINES=["FORWARD_CLUSTERED_DISABLED"])
+ if env["minizip"]:
+     env.Append(CPPDEFINES=["MINIZIP_ENABLED"])
+ if env["brotli"]:
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.cpp b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+index 5afb1b7..2efc06a 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+@@ -2675,6 +2675,16 @@ void RenderingDeviceDriverD3D12::_swap_chain_release(SwapChain *p_swap_chain) {
+ 		p_swap_chain->render_pass = RenderPassID();
+ 	}
+ 
++	if (p_swap_chain->render_pass_no_clear.id != 0) {
++		render_pass_free(p_swap_chain->render_pass_no_clear);
++		p_swap_chain->render_pass_no_clear = RenderPassID();
++	}
++
++	if (p_swap_chain->frame_latency_waitable_object != nullptr) {
++		CloseHandle(p_swap_chain->frame_latency_waitable_object);
++		p_swap_chain->frame_latency_waitable_object = nullptr;
++	}
++
+ 	p_swap_chain->d3d_swap_chain.Reset();
+ }
+ 
+@@ -2693,12 +2703,12 @@ void RenderingDeviceDriverD3D12::_swap_chain_release_buffers(SwapChain *p_swap_c
+ 	p_swap_chain->framebuffers.clear();
+ }
+ 
+-RDD::RenderPassID RenderingDeviceDriverD3D12::_swap_chain_create_render_pass(RDD::DataFormat p_format) {
++RDD::RenderPassID RenderingDeviceDriverD3D12::_swap_chain_create_render_pass(RDD::DataFormat p_format, bool p_clear) {
+ 	// Create the render pass that will be used to draw to the swap chain's framebuffers.
+ 	RDD::Attachment attachment;
+ 	attachment.format = p_format;
+ 	attachment.samples = RDD::TEXTURE_SAMPLES_1;
+-	attachment.load_op = RDD::ATTACHMENT_LOAD_OP_CLEAR;
++	attachment.load_op = p_clear ? RDD::ATTACHMENT_LOAD_OP_CLEAR : RDD::ATTACHMENT_LOAD_OP_DONT_CARE;
+ 	attachment.store_op = RDD::ATTACHMENT_STORE_OP_STORE;
+ 
+ 	RDD::Subpass subpass;
+@@ -2750,7 +2760,7 @@ Error RenderingDeviceDriverD3D12::swap_chain_resize(CommandQueueID p_cmd_queue,
+ 	const bool is_tearing_supported = context_driver->get_tearing_supported();
+ 	UINT sync_interval = 0;
+ 	UINT present_flags = 0;
+-	UINT creation_flags = 0;
++	UINT creation_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+ 	switch (surface->vsync_mode) {
+ 		case DisplayServerEnums::VSYNC_MAILBOX: {
+ 			sync_interval = 1;
+@@ -2763,7 +2773,9 @@ Error RenderingDeviceDriverD3D12::swap_chain_resize(CommandQueueID p_cmd_queue,
+ 		case DisplayServerEnums::VSYNC_DISABLED: {
+ 			sync_interval = 0;
+ 			present_flags = is_tearing_supported ? DXGI_PRESENT_ALLOW_TEARING : 0;
+-			creation_flags = is_tearing_supported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
++			if (is_tearing_supported) {
++				creation_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
++			}
+ 		} break;
+ 		case DisplayServerEnums::VSYNC_ADAPTIVE: // Unsupported.
+ 		default:
+@@ -2792,15 +2804,23 @@ Error RenderingDeviceDriverD3D12::swap_chain_resize(CommandQueueID p_cmd_queue,
+ 	bool create_for_composition = false;
+ #endif
+ 
++	const UINT desired_frame_latency = (surface->vsync_mode == DisplayServerEnums::VSYNC_DISABLED) ? MIN(2u, MAX(1u, p_desired_framebuffer_count)) : 1u;
++
+ 	DXGI_SWAP_CHAIN_DESC1 swap_chain_desc = {};
+ 	if (swap_chain->d3d_swap_chain != nullptr) {
+ 		_swap_chain_release_buffers(swap_chain);
+ 		res = swap_chain->d3d_swap_chain->ResizeBuffers(p_desired_framebuffer_count, surface->width, surface->height, DXGI_FORMAT_UNKNOWN, creation_flags);
+ 		ERR_FAIL_COND_V(!SUCCEEDED(res), ERR_UNAVAILABLE);
++		if (swap_chain->max_frame_latency != desired_frame_latency) {
++			if (SUCCEEDED(swap_chain->d3d_swap_chain->SetMaximumFrameLatency(desired_frame_latency))) {
++				swap_chain->max_frame_latency = desired_frame_latency;
++			}
++		}
+ 	} else {
+ 		DEV_ASSERT(swap_chain->render_pass.id == 0);
+-		swap_chain->render_pass = _swap_chain_create_render_pass(new_data_format);
++		swap_chain->render_pass = _swap_chain_create_render_pass(new_data_format, true);
+ 		ERR_FAIL_COND_V(!swap_chain->render_pass, ERR_CANT_CREATE);
++		swap_chain->render_pass_no_clear = _swap_chain_create_render_pass(new_data_format, false);
+ 
+ 		swap_chain_desc.BufferCount = p_desired_framebuffer_count;
+ 		swap_chain_desc.Format = RD_TO_D3D12_FORMAT[swap_chain->data_format].general_format;
+@@ -2839,6 +2859,14 @@ Error RenderingDeviceDriverD3D12::swap_chain_resize(CommandQueueID p_cmd_queue,
+ 		swap_chain_1.As(&swap_chain->d3d_swap_chain);
+ 		ERR_FAIL_NULL_V(swap_chain->d3d_swap_chain, ERR_CANT_CREATE);
+ 
++		res = swap_chain->d3d_swap_chain->SetMaximumFrameLatency(desired_frame_latency);
++		if (SUCCEEDED(res)) {
++			swap_chain->frame_latency_waitable_object = swap_chain->d3d_swap_chain->GetFrameLatencyWaitableObject();
++			swap_chain->max_frame_latency = desired_frame_latency;
++		} else {
++			WARN_PRINT_ONCE("D3D12: SetMaximumFrameLatency failed; continuing without frame latency waitable object.");
++		}
++
+ 		res = context_driver->dxgi_factory_get()->MakeWindowAssociation(surface->hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+ 		ERR_FAIL_COND_V(!SUCCEEDED(res), ERR_CANT_CREATE);
+ 	}
+@@ -2948,6 +2976,10 @@ RDD::FramebufferID RenderingDeviceDriverD3D12::swap_chain_acquire_framebuffer(Co
+ 		return FramebufferID();
+ 	}
+ 
++	if (swap_chain->frame_latency_waitable_object != nullptr) {
++		WaitForSingleObjectEx(swap_chain->frame_latency_waitable_object, 1000, FALSE);
++	}
++
+ 	const uint32_t buffer_index = swap_chain->d3d_swap_chain->GetCurrentBackBufferIndex();
+ 	DEV_ASSERT(buffer_index < swap_chain->framebuffers.size());
+ 	return swap_chain->framebuffers[buffer_index];
+@@ -2958,6 +2990,11 @@ RDD::RenderPassID RenderingDeviceDriverD3D12::swap_chain_get_render_pass(SwapCha
+ 	return swap_chain->render_pass;
+ }
+ 
++RDD::RenderPassID RenderingDeviceDriverD3D12::swap_chain_get_render_pass_no_clear(SwapChainID p_swap_chain) {
++	const SwapChain *swap_chain = (const SwapChain *)(p_swap_chain.id);
++	return swap_chain->render_pass_no_clear.id != 0 ? swap_chain->render_pass_no_clear : swap_chain->render_pass;
++}
++
+ RDD::DataFormat RenderingDeviceDriverD3D12::swap_chain_get_format(SwapChainID p_swap_chain) {
+ 	const SwapChain *swap_chain = (const SwapChain *)(p_swap_chain.id);
+ 	return swap_chain->data_format;
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.h b/drivers/d3d12/rendering_device_driver_d3d12.h
+index 14b3c41..f29fd59 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.h
++++ b/drivers/d3d12/rendering_device_driver_d3d12.h
+@@ -527,11 +527,14 @@ private:
+ 
+ 	struct SwapChain {
+ 		Microsoft::WRL::ComPtr<IDXGISwapChain3> d3d_swap_chain;
++		HANDLE frame_latency_waitable_object = nullptr;
+ 		RenderingContextDriver::SurfaceID surface = RenderingContextDriver::SurfaceID();
+ 		UINT present_flags = 0;
+ 		UINT sync_interval = 1;
+ 		UINT creation_flags = 0;
++		UINT max_frame_latency = 1;
+ 		RenderPassID render_pass;
++		RenderPassID render_pass_no_clear;
+ 		TightLocalVector<ID3D12Resource *> render_targets;
+ 		TightLocalVector<TextureInfo> render_targets_info;
+ 		TightLocalVector<FramebufferID> framebuffers;
+@@ -541,7 +544,7 @@ private:
+ 
+ 	void _swap_chain_release(SwapChain *p_swap_chain);
+ 	void _swap_chain_release_buffers(SwapChain *p_swap_chain);
+-	RenderPassID _swap_chain_create_render_pass(RDD::DataFormat p_format);
++	RenderPassID _swap_chain_create_render_pass(RDD::DataFormat p_format, bool p_clear = true);
+ 	void _determine_swap_chain_format(SwapChain *p_swap_chain, DataFormat &r_format, ColorSpace &r_color_space);
+ 
+ public:
+@@ -549,6 +552,7 @@ public:
+ 	virtual Error swap_chain_resize(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, uint32_t p_desired_framebuffer_count) override;
+ 	virtual FramebufferID swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) override;
+ 	virtual RenderPassID swap_chain_get_render_pass(SwapChainID p_swap_chain) override;
++	virtual RenderPassID swap_chain_get_render_pass_no_clear(SwapChainID p_swap_chain) override;
+ 	virtual DataFormat swap_chain_get_format(SwapChainID p_swap_chain) override;
+ 	virtual ColorSpace swap_chain_get_color_space(SwapChainID p_swap_chain) override;
+ 	virtual bool swap_chain_get_hdr_output_supported(SwapChainID p_swap_chain) override;
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.cpp b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+index 4b1bd9f..688108d 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -3645,6 +3645,11 @@ void RenderingDeviceDriverVulkan::_swap_chain_release(SwapChain *swap_chain) {
+ 		swap_chain->render_pass = RenderPassID();
+ 	}
+ 
++	if (swap_chain->render_pass_no_clear.id != 0) {
++		render_pass_free(swap_chain->render_pass_no_clear);
++		swap_chain->render_pass_no_clear = RenderPassID();
++	}
++
+ 	for (uint32_t i = 0; i < swap_chain->command_queues_acquired.size(); i++) {
+ 		_recreate_image_semaphore(swap_chain->command_queues_acquired[i], swap_chain->command_queues_acquired_semaphores[i], false);
+ 	}
+@@ -3947,6 +3952,17 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
+ 	DEV_ASSERT(swap_chain->render_pass.id == 0);
+ 	swap_chain->render_pass = RenderPassID(render_pass_info);
+ 
++	// Create a compatible LOAD_OP_DONT_CARE render pass for full-screen opaque swapchain blits.
++	attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++	VkRenderPass vk_render_pass_no_clear = VK_NULL_HANDLE;
++	err = _create_render_pass(vk_device, &pass_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_RENDER_PASS), &vk_render_pass_no_clear);
++	if (err == VK_SUCCESS) {
++		RenderPassInfo *render_pass_no_clear_info = VersatileResource::allocate<RenderPassInfo>(resources_allocator);
++		render_pass_no_clear_info->vk_render_pass = vk_render_pass_no_clear;
++		DEV_ASSERT(swap_chain->render_pass_no_clear.id == 0);
++		swap_chain->render_pass_no_clear = RenderPassID(render_pass_no_clear_info);
++	}
++
+ 	VkFramebufferCreateInfo fb_create_info = {};
+ 	fb_create_info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+ 	fb_create_info.renderPass = vk_render_pass;
+@@ -4057,6 +4073,13 @@ RDD::RenderPassID RenderingDeviceDriverVulkan::swap_chain_get_render_pass(SwapCh
+ 	return swap_chain->render_pass;
+ }
+ 
++RDD::RenderPassID RenderingDeviceDriverVulkan::swap_chain_get_render_pass_no_clear(SwapChainID p_swap_chain) {
++	DEV_ASSERT(p_swap_chain.id != 0);
++
++	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
++	return swap_chain->render_pass_no_clear.id != 0 ? swap_chain->render_pass_no_clear : swap_chain->render_pass;
++}
++
+ int RenderingDeviceDriverVulkan::swap_chain_get_pre_rotation_degrees(SwapChainID p_swap_chain) {
+ 	DEV_ASSERT(p_swap_chain.id != 0);
+ 
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.h b/drivers/vulkan/rendering_device_driver_vulkan.h
+index 6d17386..1da9447 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.h
++++ b/drivers/vulkan/rendering_device_driver_vulkan.h
+@@ -435,6 +435,7 @@ private:
+ 		LocalVector<CommandQueue *> command_queues_acquired;
+ 		LocalVector<uint32_t> command_queues_acquired_semaphores;
+ 		RenderPassID render_pass;
++		RenderPassID render_pass_no_clear;
+ 		int pre_transform_rotation_degrees = 0;
+ 		uint32_t image_index = 0;
+ #ifdef ANDROID_ENABLED
+@@ -450,6 +451,7 @@ public:
+ 	virtual Error swap_chain_resize(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, uint32_t p_desired_framebuffer_count) override final;
+ 	virtual FramebufferID swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) override final;
+ 	virtual RenderPassID swap_chain_get_render_pass(SwapChainID p_swap_chain) override final;
++	virtual RenderPassID swap_chain_get_render_pass_no_clear(SwapChainID p_swap_chain) override final;
+ 	virtual int swap_chain_get_pre_rotation_degrees(SwapChainID p_swap_chain) override final;
+ 	virtual DataFormat swap_chain_get_format(SwapChainID p_swap_chain) override final;
+ 	virtual ColorSpace swap_chain_get_color_space(SwapChainID p_swap_chain) override final;
+diff --git a/platform/windows/display_server_windows.cpp b/platform/windows/display_server_windows.cpp
+index e821786..971fa36 100644
+--- a/platform/windows/display_server_windows.cpp
++++ b/platform/windows/display_server_windows.cpp
+@@ -4379,28 +4379,29 @@ void DisplayServerWindows::process_raw_input() {
+ 	// Read until the raw queue is empty. A small pass cap can never catch up
+ 	// after a long stall reaches Windows' 10,000-message queue limit, but a
+ 	// stall-sized captured mouse tail is coalesced below before it reaches the
+-	// rest of the engine.
++	// rest of the engine. Use an 8-byte-aligned stack buffer in the common case
++	// to avoid per-frame heap allocations and the extra size-probe syscall.
++	alignas(8) BYTE stack_buf[4096];
++	LocalVector<BYTE> heap_buf;
+ 	while (true) {
+-		UINT n_buffer = 0;
+-		// With a null buffer, this reports the byte size of the first pending
+-		// message (the minimum required buffer), not a message count.
+-		if (GetRawInputBuffer(nullptr, &n_buffer, sizeof(RAWINPUTHEADER)) != 0 || n_buffer == 0) {
++		BYTE *buf = heap_buf.is_empty() ? stack_buf : heap_buf.ptr();
++		const UINT cap = heap_buf.is_empty() ? sizeof(stack_buf) : heap_buf.size();
++		UINT dw_size = cap;
++		UINT n_read = GetRawInputBuffer((PRAWINPUT)buf, &dw_size, sizeof(RAWINPUTHEADER));
++		if (n_read == (UINT)-1) {
++			if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && dw_size > cap) {
++				heap_buf.resize(dw_size);
++				continue;
++			}
+ 			flush_coalesced_raw_mouse_motion();
+ 			return;
+ 		}
+-
+-		UINT dw_size = n_buffer * sizeof(RAWINPUT);
+-		LPBYTE lpb = new BYTE[dw_size];
+-
+-		// NOTE: Use dw_size, not n_buffer.
+-		UINT n_read = GetRawInputBuffer((PRAWINPUT)lpb, &dw_size, sizeof(RAWINPUTHEADER));
+-		if (n_read == (UINT)-1 || n_read == 0) {
+-			delete[] lpb;
++		if (n_read == 0) {
+ 			flush_coalesced_raw_mouse_motion();
+ 			return;
+ 		}
+ 
+-		PRAWINPUT raw = (PRAWINPUT)lpb;
++		PRAWINPUT raw = (PRAWINPUT)buf;
+ 		for (UINT i = 0; i < n_read; ++i) {
+ 			if (mouse_mode == DisplayServerEnums::MOUSE_MODE_CAPTURED &&
+ 					raw->header.dwType == RIM_TYPEMOUSE &&
+@@ -4417,7 +4418,6 @@ void DisplayServerWindows::process_raw_input() {
+ 			// Move to next RAWINPUT in buffer.
+ 			raw = NEXTRAWINPUTBLOCK(raw);
+ 		}
+-		delete[] lpb;
+ 	}
+ }
+ 
+@@ -5883,11 +5883,14 @@ LRESULT DisplayServerWindows::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
+ 				break;
+ 			}
+ 
+-			LPBYTE lpb = new BYTE[dwSize];
++			alignas(8) BYTE stack_buf[256];
++			LPBYTE lpb = (dwSize <= sizeof(stack_buf)) ? stack_buf : new BYTE[dwSize];
+ 			if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, lpb, &dwSize, sizeof(RAWINPUTHEADER)) == dwSize) {
+ 				_process_raw_input_event(*(RAWINPUT *)lpb, window_id);
+ 			}
+-			delete[] lpb;
++			if (lpb != stack_buf) {
++				delete[] lpb;
++			}
+ 		} break;
+ 		case WT_CSRCHANGE:
+ 		case WT_PROXIMITY: {
+diff --git a/platform/windows/os_windows.cpp b/platform/windows/os_windows.cpp
+index 1cf034b..fde7e04 100644
+--- a/platform/windows/os_windows.cpp
++++ b/platform/windows/os_windows.cpp
+@@ -975,7 +975,50 @@ double OS_Windows::get_unix_time() const {
+ 	return (double)(ticks_time - TICKS_TO_UNIX_EPOCH) / WINDOWS_TICKS_PER_SECOND;
+ }
+ 
++#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
++#endif
++
++namespace {
++struct HighResWaitableTimer {
++	HANDLE handle = nullptr;
++	bool attempted = false;
++
++	HANDLE get() {
++		if (!attempted) {
++			attempted = true;
++			handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
++		}
++		return handle;
++	}
++
++	~HighResWaitableTimer() {
++		if (handle != nullptr) {
++			CloseHandle(handle);
++			handle = nullptr;
++		}
++	}
++};
++
++static HANDLE _get_thread_high_res_timer() {
++	thread_local HighResWaitableTimer timer;
++	return timer.get();
++}
++} // namespace
++
+ void OS_Windows::delay_usec(uint32_t p_usec) const {
++	if (p_usec == 0) {
++		return;
++	}
++	HANDLE timer = _get_thread_high_res_timer();
++	if (timer != nullptr) {
++		LARGE_INTEGER due_time;
++		due_time.QuadPart = -static_cast<LONGLONG>(p_usec) * 10LL;
++		if (SetWaitableTimer(timer, &due_time, 0, nullptr, nullptr, FALSE)) {
++			WaitForSingleObject(timer, INFINITE);
++			return;
++		}
++	}
+ 	if (p_usec < 1000) {
+ 		Sleep(1);
+ 	} else {
+@@ -2648,25 +2691,38 @@ void OS_Windows::add_frame_delay(bool p_can_draw, bool p_wake_for_events) {
+ 		target_ticks += dynamic_delay;
+ 		uint64_t current_ticks = get_ticks_usec();
+ 
+-		if (!is_in_low_processor_usage_mode()) {
+-			if (target_ticks > current_ticks + delay_resolution) {
+-				uint64_t delay_time = target_ticks - current_ticks - delay_resolution;
+-				// Make sure we always sleep for a multiple of delay_resolution to avoid overshooting.
+-				// Refer to: https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-sleep#remarks
+-				delay_time = (delay_time / delay_resolution) * delay_resolution;
+-				if (delay_time > 0) {
+-					delay_usec(delay_time);
++		if (!is_in_low_processor_usage_mode() && p_can_draw) {
++			HANDLE timer = _get_thread_high_res_timer();
++			constexpr uint64_t HIGH_RES_SPIN_MARGIN_USEC = 500;
++			const uint64_t spin_margin = (timer != nullptr) ? HIGH_RES_SPIN_MARGIN_USEC : delay_resolution;
++			if (target_ticks > current_ticks + spin_margin) {
++				uint64_t sleep_usec = target_ticks - current_ticks - spin_margin;
++				if (timer != nullptr) {
++					LARGE_INTEGER due_time;
++					due_time.QuadPart = -static_cast<LONGLONG>(sleep_usec) * 10LL;
++					if (SetWaitableTimer(timer, &due_time, 0, nullptr, nullptr, FALSE)) {
++						WaitForSingleObject(timer, INFINITE);
++					} else if (sleep_usec >= 1000) {
++						Sleep(static_cast<DWORD>(sleep_usec / 1000));
++					}
++				} else {
++					// Fallback for Windows < 10 1803: sleep for a multiple of delay_resolution to avoid overshooting.
++					// Refer to: https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-sleep#remarks
++					uint64_t delay_time = (sleep_usec / delay_resolution) * delay_resolution;
++					if (delay_time > 0) {
++						Sleep(static_cast<DWORD>(delay_time / 1000));
++					}
+ 				}
+ 			}
+-			// Busy wait for the remainder of time.
++			// Short spin-wait for the remainder of time for sub-50us frame pacing precision.
+ 			while (get_ticks_usec() < target_ticks) {
+ 				YieldProcessor();
+ 			}
+ 		} else {
+-			// Use a more relaxed approach for low processor usage mode.
+-			// This has worse frame pacing but is more power efficient.
++			// Use a more relaxed approach for low processor usage mode or minimized/non-drawable window.
++			// This has worse frame pacing but avoids busy-wait CPU burn when minimized or unfocused.
+ 			if (current_ticks < target_ticks) {
+-				delay_usec(target_ticks - current_ticks);
++				delay_usec(static_cast<uint32_t>(MIN(target_ticks - current_ticks, (uint64_t)UINT32_MAX)));
+ 			}
+ 		}
+ 
+diff --git a/servers/rendering/renderer_rd/SCsub b/servers/rendering/renderer_rd/SCsub
+index c6d9e3e..3b331ac 100644
+--- a/servers/rendering/renderer_rd/SCsub
++++ b/servers/rendering/renderer_rd/SCsub
+@@ -7,7 +7,8 @@ env.add_source_files(env.servers_sources, "*.cpp")
+ 
+ SConscript("effects/SCsub")
+ SConscript("environment/SCsub")
+-SConscript("forward_clustered/SCsub")
++if not env["disable_forward_clustered"]:
++    SConscript("forward_clustered/SCsub")
+ SConscript("forward_mobile/SCsub")
+ SConscript("shaders/SCsub")
+ SConscript("spirv-reflect/SCsub")
+diff --git a/servers/rendering/renderer_rd/effects/SCsub b/servers/rendering/renderer_rd/effects/SCsub
+index e0efb7b..a63b844 100644
+--- a/servers/rendering/renderer_rd/effects/SCsub
++++ b/servers/rendering/renderer_rd/effects/SCsub
+@@ -15,11 +15,12 @@ if env["metal"]:
+ 
+ thirdparty_obj = []
+ 
+-thirdparty_dir = "#thirdparty/amd-fsr2/"
+-thirdparty_sources = ["ffx_assert.cpp", "ffx_fsr2.cpp"]
+-thirdparty_sources = [thirdparty_dir + file for file in thirdparty_sources]
++if not env["disable_forward_clustered"]:
++    thirdparty_dir = "#thirdparty/amd-fsr2/"
++    thirdparty_sources = ["ffx_assert.cpp", "ffx_fsr2.cpp"]
++    thirdparty_sources = [thirdparty_dir + file for file in thirdparty_sources]
+ 
+-env_effects.Prepend(CPPPATH=[thirdparty_dir])
++    env_effects.Prepend(CPPPATH=[thirdparty_dir])
+ 
+ 
+ def areatex_builder(target, source, env):
+@@ -59,21 +60,28 @@ inline constexpr const unsigned char search_tex_png[] = {{
+ 
+ env.CommandNoCache("smaa_search_tex.gen.h", "#thirdparty/smaa/SearchTex.png", env.Run(searchtex_builder))
+ 
+-# This flag doesn't actually control anything GCC specific in FSR2. It determines
+-# if symbols should be exported, which is not required for Godot.
+-env_effects.Append(CPPDEFINES=["FFX_GCC"])
++if not env["disable_forward_clustered"]:
++    # This flag doesn't actually control anything GCC specific in FSR2. It determines
++    # if symbols should be exported, which is not required for Godot.
++    env_effects.Append(CPPDEFINES=["FFX_GCC"])
+ 
+-env_thirdparty = env_effects.Clone()
+-env_thirdparty.disable_warnings()
+-env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
+-env.servers_sources += thirdparty_obj
++    env_thirdparty = env_effects.Clone()
++    env_thirdparty.disable_warnings()
++    env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
++    env.servers_sources += thirdparty_obj
+ 
+ # Godot source files
+ 
+ module_obj = []
+ 
+-env_effects.add_source_files(module_obj, "*.cpp")
++if env["disable_forward_clustered"]:
++    clustered_only = {"fsr2.cpp", "motion_vectors_store.cpp", "ss_effects.cpp", "taa.cpp"}
++    effect_sources = [f for f in env_effects.Glob("*.cpp") if f.name not in clustered_only and not str(f).endswith(".gen.cpp")]
++    env_effects.add_source_files(module_obj, effect_sources)
++else:
++    env_effects.add_source_files(module_obj, "*.cpp")
+ env.servers_sources += module_obj
+ 
+ # Needed to force rebuilding the module files when the thirdparty library is updated.
+-env.Depends(module_obj, thirdparty_obj)
++if thirdparty_obj:
++    env.Depends(module_obj, thirdparty_obj)
+diff --git a/servers/rendering/renderer_rd/effects/tone_mapper.cpp b/servers/rendering/renderer_rd/effects/tone_mapper.cpp
+index 3ee5b78..da56f53 100644
+--- a/servers/rendering/renderer_rd/effects/tone_mapper.cpp
++++ b/servers/rendering/renderer_rd/effects/tone_mapper.cpp
+@@ -208,7 +208,7 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
+ 	RID shader = tonemap.shader.version_get_shader(tonemap.shader_version, mode);
+ 	ERR_FAIL_COND(shader.is_null());
+ 
+-	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dst_framebuffer);
++	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dst_framebuffer, RD::DRAW_IGNORE_COLOR_0);
+ 	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, tonemap.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dst_framebuffer), false, RD::get_singleton()->draw_list_get_current_pass()));
+ 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color), 0);
+ 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, u_exposure_texture), 1);
+@@ -304,7 +304,7 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
+ 	RID shader = tonemap_mobile.shader.version_get_shader(tonemap_mobile.shader_version, mode);
+ 	ERR_FAIL_COND(shader.is_null());
+ 
+-	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dst_framebuffer);
++	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dst_framebuffer, RD::DRAW_IGNORE_COLOR_0);
+ 	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, tonemap_mobile.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dst_framebuffer), false, RD::get_singleton()->draw_list_get_current_pass(), spec_constant));
+ 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color, u_glow_texture, u_glow_map, u_color_correction_texture), 0);
+ 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &tonemap_mobile.push_constant, sizeof(TonemapPushConstantMobile));
+diff --git a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+index b30e19c..8ff12fb 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+@@ -81,10 +81,22 @@ void RenderForwardMobile::ForwardIDStorageMobile::map_forward_id(RendererRD::For
+ }
+ 
+ void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceForwardMobile *p_instance) {
+-	uint64_t current_frame = RSG::rasterizer->get_frame_number();
+-
+ 	p_instance_data->omni_lights[0] = 0xFFFFFFFF;
+ 	p_instance_data->omni_lights[1] = 0xFFFFFFFF;
++	p_instance_data->spot_lights[0] = 0xFFFFFFFF;
++	p_instance_data->spot_lights[1] = 0xFFFFFFFF;
++	p_instance_data->area_lights[0] = 0xFFFFFFFF;
++	p_instance_data->area_lights[1] = 0xFFFFFFFF;
++	p_instance_data->decals[0] = 0xFFFFFFFF;
++	p_instance_data->decals[1] = 0xFFFFFFFF;
++	p_instance_data->reflection_probes[0] = 0xFFFFFFFF;
++	p_instance_data->reflection_probes[1] = 0xFFFFFFFF;
++
++	if ((p_instance->omni_light_count | p_instance->spot_light_count | p_instance->area_light_count | p_instance->decals_count | p_instance->reflection_probe_count) == 0) {
++		return;
++	}
++
++	uint64_t current_frame = RSG::rasterizer->get_frame_number();
+ 
+ 	uint32_t idx = 0;
+ 	for (uint32_t i = 0; i < p_instance->omni_light_count; i++) {
+@@ -99,9 +111,6 @@ void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::Instan
+ 		}
+ 	}
+ 
+-	p_instance_data->spot_lights[0] = 0xFFFFFFFF;
+-	p_instance_data->spot_lights[1] = 0xFFFFFFFF;
+-
+ 	idx = 0;
+ 	for (uint32_t i = 0; i < p_instance->spot_light_count; i++) {
+ 		uint32_t ofs = idx < 4 ? 0 : 1;
+@@ -114,9 +123,6 @@ void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::Instan
+ 		}
+ 	}
+ 
+-	p_instance_data->area_lights[0] = 0xFFFFFFFF;
+-	p_instance_data->area_lights[1] = 0xFFFFFFFF;
+-
+ 	idx = 0;
+ 	for (uint32_t i = 0; i < p_instance->area_light_count; i++) {
+ 		uint32_t ofs = idx < 4 ? 0 : 1;
+@@ -129,9 +135,6 @@ void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::Instan
+ 		}
+ 	}
+ 
+-	p_instance_data->decals[0] = 0xFFFFFFFF;
+-	p_instance_data->decals[1] = 0xFFFFFFFF;
+-
+ 	idx = 0;
+ 	for (uint32_t i = 0; i < p_instance->decals_count; i++) {
+ 		uint32_t ofs = idx < 4 ? 0 : 1;
+@@ -144,27 +147,26 @@ void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::Instan
+ 		}
+ 	}
+ 
+-	p_instance_data->reflection_probes[0] = 0xFFFFFFFF;
+-	p_instance_data->reflection_probes[1] = 0xFFFFFFFF;
+-
+-	ForwardIDByMapSort sorted_reflection_probes[MAX_RDL_CULL];
+-	for (uint32_t i = 0; i < p_instance->reflection_probe_count; i++) {
+-		sorted_reflection_probes[i].forward_id = p_instance->reflection_probes[i];
+-		sorted_reflection_probes[i].map = forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_REFLECTION_PROBE].map[p_instance->reflection_probes[i]];
+-	}
++	if (p_instance->reflection_probe_count > 0) {
++		ForwardIDByMapSort sorted_reflection_probes[MAX_RDL_CULL];
++		for (uint32_t i = 0; i < p_instance->reflection_probe_count; i++) {
++			sorted_reflection_probes[i].forward_id = p_instance->reflection_probes[i];
++			sorted_reflection_probes[i].map = forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_REFLECTION_PROBE].map[p_instance->reflection_probes[i]];
++		}
+ 
+-	SortArray<ForwardIDByMapSort> sort_array;
+-	sort_array.sort(sorted_reflection_probes, p_instance->reflection_probe_count);
++		SortArray<ForwardIDByMapSort> sort_array;
++		sort_array.sort(sorted_reflection_probes, p_instance->reflection_probe_count);
+ 
+-	idx = 0;
+-	for (uint32_t i = 0; i < p_instance->reflection_probe_count; i++) {
+-		uint32_t ofs = idx < 4 ? 0 : 1;
+-		uint32_t shift = (idx & 0x3) << 3;
+-		uint32_t mask = ~(0xFF << shift);
+-		if (forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_REFLECTION_PROBE].last_pass[sorted_reflection_probes[i].forward_id] == current_frame) {
+-			p_instance_data->reflection_probes[ofs] &= mask;
+-			p_instance_data->reflection_probes[ofs] |= uint32_t(forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_REFLECTION_PROBE].map[sorted_reflection_probes[i].forward_id]) << shift;
+-			idx++;
++		idx = 0;
++		for (uint32_t i = 0; i < p_instance->reflection_probe_count; i++) {
++			uint32_t ofs = idx < 4 ? 0 : 1;
++			uint32_t shift = (idx & 0x3) << 3;
++			uint32_t mask = ~(0xFF << shift);
++			if (forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_REFLECTION_PROBE].last_pass[sorted_reflection_probes[i].forward_id] == current_frame) {
++				p_instance_data->reflection_probes[ofs] &= mask;
++				p_instance_data->reflection_probes[ofs] |= uint32_t(forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_REFLECTION_PROBE].map[sorted_reflection_probes[i].forward_id]) << shift;
++				idx++;
++			}
+ 		}
+ 	}
+ }
+@@ -232,6 +234,26 @@ RID RenderForwardMobile::RenderBufferDataForwardMobile::get_color_fbs(Framebuffe
+ 
+ 	uint32_t view_count = render_buffers->get_view_count();
+ 
++	// Handle direct-to-sRGB early so RB_TEX_COLOR is never lazily allocated when bypassed.
++	if (p_config_type == FB_CONFIG_RENDER_DIRECT_SRGB) {
++		RID render_target = render_buffers->get_render_target();
++		ERR_FAIL_COND_V(render_target.is_null(), RID());
++		RID target_buffer_srgb = texture_storage->render_target_get_rd_texture_srgb(render_target);
++		ERR_FAIL_COND_V(target_buffer_srgb.is_null(), RID());
++
++		Vector<RID> direct_textures;
++		direct_textures.push_back(target_buffer_srgb); // 0 - sRGB render target color buffer.
++		direct_textures.push_back(render_buffers->get_depth_texture()); // 1 - depth buffer.
++
++		Vector<RD::FramebufferPass> direct_passes;
++		RD::FramebufferPass pass;
++		pass.color_attachments.push_back(0);
++		pass.depth_attachment = 1;
++		direct_passes.push_back(pass);
++
++		return FramebufferCacheRD::get_singleton()->get_cache_multipass(direct_textures, direct_passes, view_count);
++	}
++
+ 	RID vrs_texture;
+ #ifndef XR_DISABLED
+ 	if (render_buffers->get_vrs_mode() == RSE::VIEWPORT_VRS_XR) {
+@@ -336,6 +358,9 @@ RID RenderForwardMobile::RenderBufferDataForwardMobile::get_color_fbs(Framebuffe
+ 
+ 			return FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, view_count);
+ 		} break;
++
++		case FB_CONFIG_RENDER_DIRECT_SRGB:
++			break;
+ 		default:
+ 			break;
+ 	};
+@@ -877,6 +902,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
+ 	bool merge_transparent_pass = true; // If true: we can do our transparent pass in the same pass as our opaque pass.
+ 	bool using_subpass_post_process = true; // If true: we can do our post processing in a subpass
++	bool bypass_tonemap_direct_srgb = false; // If true: render directly to R8G8B8A8_SRGB render target, skipping intermediate color buffer + tonemap subpass.
+ 	RendererRD::MaterialStorage::Samplers samplers;
+ 	bool hdr_render_target = false;
+ 
+@@ -917,7 +943,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 		}
+ 	} else {
+ 		//do not render reflections when rendering a reflection probe
+-		light_storage->update_reflection_probe_buffer(p_render_data, *p_render_data->reflection_probes, p_render_data->scene_data->cam_transform.affine_inverse(), p_render_data->environment);
++		light_storage->update_reflection_probe_buffer(p_render_data, *p_render_data->reflection_probes, p_render_data->reflection_probes->size() == 0 ? Transform3D() : p_render_data->scene_data->cam_transform.affine_inverse(), p_render_data->environment);
+ 	}
+ 
+ 	// Update light and decal buffer first so we know what lights and decals are safe to pair with.
+@@ -999,7 +1025,41 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 			resolve_depth_buffer = true;
+ 		}
+ 
+-		if (using_subpass_post_process) {
++		samplers = rb->get_samplers();
++
++		hdr_render_target = RendererRD::TextureStorage::get_singleton()->render_target_is_using_hdr(rb->get_render_target());
++		if (hdr_render_target) {
++			global_pipeline_data_required.use_hdr_render_target = true;
++		} else {
++			global_pipeline_data_required.use_ldr_render_target = true;
++		}
++
++		// Lossless direct-to-sRGB fast-path: when linear tonemapping with unit exposure and no post-processing/MSAA/scaling/debanding,
++		// render 3D directly into the render target's R8G8B8A8_SRGB view so fixed-function ROP does linear->sRGB at zero ALU/bandwidth cost.
++		if (using_subpass_post_process && !use_msaa && !hdr_render_target &&
++				rb->get_view_count() == 1 &&
++				rb->get_internal_size() == rb->get_target_size() &&
++				!rb->get_use_debanding() &&
++				get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED &&
++				p_render_data->render_region == Rect2i() &&
++				rb->get_vrs_mode() == RSE::VIEWPORT_VRS_DISABLED && !rb->has_texture(RB_SCOPE_VRS, RB_TEXTURE) &&
++				texture_storage->render_target_get_msaa(render_target) == RSE::VIEWPORT_MSAA_DISABLED) {
++			bool env_ok = true;
++			if (p_render_data->environment.is_valid()) {
++				env_ok = environment_get_tone_mapper(p_render_data->environment) == RSE::ENV_TONE_MAPPER_LINEAR &&
++						Math::is_equal_approx(environment_get_exposure(p_render_data->environment), 1.0f) &&
++						!environment_get_adjustments_enabled(p_render_data->environment) &&
++						environment_get_background(p_render_data->environment) != RSE::ENV_BG_KEEP;
++			}
++			if (env_ok && texture_storage->render_target_get_rd_texture_srgb(render_target).is_valid()) {
++				bypass_tonemap_direct_srgb = true;
++			}
++		}
++
++		if (bypass_tonemap_direct_srgb) {
++			framebuffer = rb_data->get_color_fbs(RenderBufferDataForwardMobile::FB_CONFIG_RENDER_DIRECT_SRGB, false);
++			global_pipeline_data_required.use_direct_srgb = true;
++		} else if (using_subpass_post_process) {
+ 			// We can do all in one go.
+ 			framebuffer = rb_data->get_color_fbs(RenderBufferDataForwardMobile::FB_CONFIG_RENDER_AND_POST_PASS, resolve_depth_buffer && supports_depth_resolve);
+ 			global_pipeline_data_required.use_subpass_post_pass = true;
+@@ -1008,13 +1068,21 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 			framebuffer = rb_data->get_color_fbs(RenderBufferDataForwardMobile::FB_CONFIG_RENDER_PASS, resolve_depth_buffer && supports_depth_resolve);
+ 			global_pipeline_data_required.use_separate_post_pass = true;
+ 		}
+-		samplers = rb->get_samplers();
+ 
+-		hdr_render_target = RendererRD::TextureStorage::get_singleton()->render_target_is_using_hdr(rb->get_render_target());
+-		if (hdr_render_target) {
+-			global_pipeline_data_required.use_hdr_render_target = true;
+-		} else {
+-			global_pipeline_data_required.use_ldr_render_target = true;
++		// Mark RB_TEX_DEPTH discardable (STORE_OP_DONT_CARE) when nothing after the 3D pass reads depth (saves 4 B/px depth flush).
++		if (!use_msaa && !has_depth_texture_override) {
++			RID depth_tex = rb->get_depth_texture();
++			if (depth_tex.is_valid()) {
++				const bool uses_dof = p_render_data->environment.is_valid() && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
++				const bool depth_discardable = merge_transparent_pass &&
++						!scene_state.used_depth_texture &&
++						!global_surface_data.depth_texture_used &&
++						!ce_has_post_opaque && !ce_has_pre_transparent && !ce_has_post_transparent &&
++						!p_render_data->scene_data->calculate_motion_vectors &&
++						!uses_dof &&
++						get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
++				RD::get_singleton()->texture_set_discardable(depth_tex, depth_discardable);
++			}
+ 		}
+ 	} else {
+ 		ERR_FAIL(); //bug?
+@@ -1022,7 +1090,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 
+ 	if (render_target.is_valid()) {
+ 		// Set subsampled images as not allowed on this render target, if we are using incompatible rendering features.
+-		texture_storage->render_target_set_subsampled_allowed(render_target, using_subpass_post_process);
++		texture_storage->render_target_set_subsampled_allowed(render_target, using_subpass_post_process && !bypass_tonemap_direct_srgb);
+ 	}
+ 
+ 	if (p_render_data->scene_data->view_count > 1) {
+@@ -1045,21 +1113,35 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 
+ 	p_render_data->scene_data->emissive_exposure_normalization = -1.0;
+ 
+-	RD::get_singleton()->draw_command_begin_label("Render Setup");
++	// Skip redundant 1st _setup_environment() UBO upload when no pre-opaque consumer (shadows/sky/compositor/motion-vectors) runs before the opaque pass.
++	bool ce_has_pre_opaque = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE, p_render_data);
++	bool needs_sky_setup = false;
++	if (get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW && is_environment(p_render_data->environment)) {
++		RSE::EnvironmentAmbientSource ambient_source = environment_get_ambient_source(p_render_data->environment);
++		RSE::EnvironmentBG bg_mode = environment_get_background(p_render_data->environment);
++		RSE::EnvironmentReflectionSource reflection_source = environment_get_reflection_source(p_render_data->environment);
++		bool env_draw_sky = (bg_mode == RSE::ENV_BG_SKY && !p_render_data->transparent_bg);
++		bool env_draw_sky_fog = ((bg_mode == RSE::ENV_BG_CLEAR_COLOR || bg_mode == RSE::ENV_BG_COLOR) && !p_render_data->transparent_bg && environment_get_fog_enabled(p_render_data->environment));
++		needs_sky_setup = env_draw_sky || env_draw_sky_fog || (reflection_source == RSE::ENV_REFLECTION_SOURCE_BG && bg_mode == RSE::ENV_BG_SKY) || reflection_source == RSE::ENV_REFLECTION_SOURCE_SKY || ambient_source == RSE::ENV_AMBIENT_SOURCE_SKY;
++	}
++	bool needs_pre_opaque_env = p_render_data->render_shadow_count > 0 || needs_sky_setup || ce_has_pre_opaque || (rb_data.is_valid() && p_render_data->scene_data->calculate_motion_vectors) || p_render_data->scene_data->get_uniform_buffer().is_null();
++	if (needs_pre_opaque_env) {
++		RD::get_singleton()->draw_command_begin_label("Render Setup");
+ 
+-	_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
++		_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false, false, bypass_tonemap_direct_srgb ? 1.0f : 0.0f);
+ 
+-	// May have changed due to the above (light buffer enlarged, as an example).
+-	_update_render_base_uniform_set();
++		// May have changed due to the above (light buffer enlarged, as an example).
++		_update_render_base_uniform_set();
+ 
+-	RD::get_singleton()->draw_command_end_label(); // Render Setup
++		RD::get_singleton()->draw_command_end_label(); // Render Setup
++	}
+ 
+ 	// setup environment
+ 	RID radiance_texture;
+ 	bool draw_sky = false;
+ 	bool draw_sky_fog_only = false;
+ 	// We invert luminance_multiplier for sky so that we can combine it with exposure value.
+-	float inverse_luminance_multiplier = 1.0 / rb->get_luminance_multiplier();
++	float inverse_luminance_multiplier = bypass_tonemap_direct_srgb ? 1.0f : (1.0f / rb->get_luminance_multiplier());
+ 	float sky_luminance_multiplier = 1.0 / 2.0; // Hardcoded since sky always uses LDR in the mobile renderer
+ 	float sky_brightness_multiplier = 1.0;
+ 
+@@ -1142,7 +1224,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 
+ 			if (draw_sky || draw_sky_fog_only) {
+ 				// update sky half/quarter res buffers (if required)
+-				sky.update_res_buffers(rb, p_render_data->environment, time, sky_luminance_multiplier, sky_brightness_multiplier);
++				sky.update_res_buffers(rb, p_render_data->environment, time, bypass_tonemap_direct_srgb ? 1.0f : sky_luminance_multiplier, sky_brightness_multiplier);
+ 			}
+ 			RD::get_singleton()->draw_command_end_label(); // Setup Sky
+ 		}
+@@ -1179,7 +1261,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 		base_specialization.scene_use_ambient_cubemap = use_ambient_cubemap;
+ 		base_specialization.scene_use_reflection_cubemap = use_reflection_cubemap;
+ 		base_specialization.scene_roughness_limiter_enabled = p_render_data->render_buffers.is_valid() && screen_space_roughness_limiter_is_active();
+-		base_specialization.luminance_multiplier = p_render_data->render_buffers.is_valid() ? p_render_data->render_buffers->get_luminance_multiplier() : 1.0;
++		base_specialization.luminance_multiplier = bypass_tonemap_direct_srgb ? 1.0f : (p_render_data->render_buffers.is_valid() ? p_render_data->render_buffers->get_luminance_multiplier() : 1.0f);
+ 	}
+ 
+ 	{
+@@ -1219,9 +1301,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 		// Shadow pass can change the base uniform set samplers.
+ 		_update_render_base_uniform_set();
+ 
+-		_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, p_render_data->render_buffers.is_valid());
++		_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, p_render_data->render_buffers.is_valid(), false, bypass_tonemap_direct_srgb ? 1.0f : 0.0f);
+ 
+-		if (merge_transparent_pass && using_subpass_post_process) {
++		if (merge_transparent_pass && using_subpass_post_process && !bypass_tonemap_direct_srgb) {
+ 			RENDER_TIMESTAMP("Render Opaque + Transparent + Tonemap");
+ 		} else if (merge_transparent_pass) {
+ 			RENDER_TIMESTAMP("Render Opaque + Transparent");
+@@ -1231,9 +1313,10 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 
+ 		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, radiance_texture, samplers, true);
+ 
+-		// Set clear colors.
++		// Set clear colors. Skip color clear (LOAD_OP_DONT_CARE) when opaque sky covers every background pixel.
++		const bool ignore_color_clear = !load_color && !copy_canvas && (draw_sky || draw_sky_fog_only) && !p_render_data->transparent_bg && get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
+ 		Vector<Color> c;
+-		if (!load_color) {
++		if (!load_color && !ignore_color_clear) {
+ 			Color cc = clear_color.srgb_to_linear() * inverse_luminance_multiplier;
+ 			if (rb_data.is_valid()) {
+ 				cc.a = 0; // For transparent viewport backgrounds.
+@@ -1244,13 +1327,20 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 				if (use_msaa) {
+ 					c.push_back(clear_color.srgb_to_linear() * inverse_luminance_multiplier); // Our resolve buffer.
+ 				}
+-				if (using_subpass_post_process) {
++				if (using_subpass_post_process && !bypass_tonemap_direct_srgb) {
+ 					c.push_back(Color()); // Our 2D buffer we're copying into.
+ 				}
+ 			}
+ 		}
+ 
+-		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(framebuffer, load_color ? RD::DRAW_CLEAR_DEPTH : (RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_DEPTH), c, 0.0f, 0, p_render_data->render_region, breadcrumb);
++		BitField<RD::DrawFlags> draw_flags = RD::DRAW_CLEAR_DEPTH;
++		if (ignore_color_clear) {
++			draw_flags.set_flag(RD::DRAW_IGNORE_COLOR_0);
++		} else if (!load_color) {
++			draw_flags.set_flag(RD::DRAW_CLEAR_COLOR_0);
++		}
++
++		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(framebuffer, draw_flags, c, 0.0f, 0, p_render_data->render_region, breadcrumb);
+ 		RD::FramebufferFormatID fb_format = RD::get_singleton()->framebuffer_get_format(framebuffer);
+ 
+ 		if (copy_canvas) {
+@@ -1302,7 +1392,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 			}
+ 
+ 			// blit to tonemap
+-			if (rb_data.is_valid() && using_subpass_post_process) {
++			if (rb_data.is_valid() && using_subpass_post_process && !bypass_tonemap_direct_srgb) {
+ 				_post_process_subpass(p_render_data->render_buffers->get_internal_texture(), framebuffer, p_render_data);
+ 			}
+ 
+@@ -2360,7 +2450,7 @@ void RenderForwardMobile::_fill_render_list(RenderListType p_render_list, const
+ 	}
+ }
+ 
+-void RenderForwardMobile::_setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers, bool p_pancake_shadows) {
++void RenderForwardMobile::_setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers, bool p_pancake_shadows, float p_luminance_multiplier_override) {
+ 	RID env = is_environment(p_render_data->environment) ? p_render_data->environment : RID();
+ 	RID reflection_probe_instance = p_render_data->reflection_probe.is_valid() ? RendererRD::LightStorage::get_singleton()->reflection_probe_instance_get_probe(p_render_data->reflection_probe) : RID();
+ 
+@@ -2369,7 +2459,7 @@ void RenderForwardMobile::_setup_environment(const RenderDataRD *p_render_data,
+ 		scene_state.uniform_buffers.set_uniform_size(0u, p_render_data->scene_data->get_uniform_buffer_size_bytes());
+ 	}
+ 
+-	float luminance_multiplier = p_render_data->render_buffers.is_valid() ? p_render_data->render_buffers->get_luminance_multiplier() : 1.0;
++	float luminance_multiplier = p_luminance_multiplier_override > 0.0f ? p_luminance_multiplier_override : (p_render_data->render_buffers.is_valid() ? p_render_data->render_buffers->get_luminance_multiplier() : 1.0f);
+ 
+ 	// Start a new setup.
+ 	scene_state.uniform_buffers.prepare_for_upload();
+@@ -3290,6 +3380,31 @@ static RD::FramebufferFormatID _get_color_framebuffer_format_for_pipeline(RD::Da
+ 	return RD::get_singleton()->framebuffer_format_create_multipass(attachments, passes, p_view_count, vrs_attachment);
+ }
+ 
++static RD::FramebufferFormatID _get_direct_srgb_framebuffer_format_for_pipeline(bool p_can_be_storage) {
++	RD::AttachmentFormat attachment;
++	thread_local Vector<RD::AttachmentFormat> attachments;
++	attachments.clear();
++
++	attachment.samples = RD::TEXTURE_SAMPLES_1;
++	attachment.format = RendererRD::TextureStorage::render_target_get_color_format(false, true);
++	attachment.usage_flags = RendererRD::TextureStorage::render_target_get_color_usage_bits(false);
++	attachments.push_back(attachment);
++
++	attachment.samples = RD::TEXTURE_SAMPLES_1;
++	attachment.format = RenderSceneBuffersRD::get_depth_format(false, false, p_can_be_storage);
++	attachment.usage_flags = RenderSceneBuffersRD::get_depth_usage_bits(false, false, p_can_be_storage);
++	attachments.push_back(attachment);
++
++	RD::FramebufferPass pass;
++	thread_local Vector<RD::FramebufferPass> passes;
++	passes.clear();
++	pass.color_attachments.push_back(0);
++	pass.depth_attachment = 1;
++	passes.push_back(pass);
++
++	return RD::get_singleton()->framebuffer_format_create_multipass(attachments, passes, 1, -1);
++}
++
+ static RD::FramebufferFormatID _get_reflection_probe_color_framebuffer_format_for_pipeline(bool p_storage) {
+ 	RD::AttachmentFormat attachment;
+ 	thread_local Vector<RD::AttachmentFormat> attachments;
+@@ -3397,6 +3512,17 @@ void RenderForwardMobile::_mesh_compile_pipelines_for_surface(const SurfacePipel
+ 		}
+ 	}
+ 
++	if (p_global.use_direct_srgb) {
++		pipeline_key.version = SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS;
++		pipeline_key.framebuffer_format_id = _get_direct_srgb_framebuffer_format_for_pipeline(buffers_can_be_storage);
++		_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.mesh_surface, p_surface.instanced, p_source, pipeline_key, r_pipeline_pairs);
++
++		if (p_global.use_lightmaps && p_surface.can_use_lightmap) {
++			pipeline_key.version = SceneShaderForwardMobile::SHADER_VERSION_LIGHTMAP_COLOR_PASS;
++			_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.mesh_surface, p_surface.instanced, p_source, pipeline_key, r_pipeline_pairs);
++		}
++	}
++
+ 	if (p_global.use_reflection_probes) {
+ 		pipeline_key.version = SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS;
+ 		pipeline_key.framebuffer_format_id = _get_reflection_probe_color_framebuffer_format_for_pipeline(octmap_use_storage);
+diff --git a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h
+index 0b156b0..25da37b 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h
++++ b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h
+@@ -84,6 +84,7 @@ private:
+ 		enum FramebufferConfigType {
+ 			FB_CONFIG_RENDER_PASS, // Single pass framebuffer for normal rendering.
+ 			FB_CONFIG_RENDER_AND_POST_PASS, // Two subpasses, one for normal rendering, one for post processing.
++			FB_CONFIG_RENDER_DIRECT_SRGB, // Single pass framebuffer rendering directly to the LDR sRGB render target (bypasses tonemap subpass).
+ 			FB_CONFIG_MAX
+ 		};
+ 
+@@ -178,7 +179,7 @@ private:
+ 	void _fill_instance_data(RenderListType p_render_list, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
+ 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false);
+ 
+-	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false);
++	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false, float p_luminance_multiplier_override = 0.0f);
+ 	void _setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform);
+ 
+ 	RID render_base_uniform_set;
+@@ -338,7 +339,13 @@ private:
+ 
+ 		struct SortByKey {
+ 			_FORCE_INLINE_ bool operator()(const GeometryInstanceSurfaceDataCache *A, const GeometryInstanceSurfaceDataCache *B) const {
+-				return (A->sort.sort_key2 == B->sort.sort_key2) ? (A->sort.sort_key1 < B->sort.sort_key1) : (A->sort.sort_key2 < B->sort.sort_key2);
++				if (A->sort.sort_key2 != B->sort.sort_key2) {
++					return A->sort.sort_key2 < B->sort.sort_key2;
++				}
++				if (A->sort.sort_key1 != B->sort.sort_key1) {
++					return A->sort.sort_key1 < B->sort.sort_key1;
++				}
++				return A->owner->depth < B->owner->depth;
+ 			}
+ 		};
+ 
+@@ -359,7 +366,13 @@ private:
+ 				if (a_stencil != b_stencil) {
+ 					return a_stencil < b_stencil;
+ 				}
+-				return (A->sort.sort_key2 == B->sort.sort_key2) ? (A->sort.sort_key1 < B->sort.sort_key1) : (A->sort.sort_key2 < B->sort.sort_key2);
++				if (A->sort.sort_key2 != B->sort.sort_key2) {
++					return A->sort.sort_key2 < B->sort.sort_key2;
++				}
++				if (A->sort.sort_key1 != B->sort.sort_key1) {
++					return A->sort.sort_key1 < B->sort.sort_key1;
++				}
++				return A->owner->depth < B->owner->depth;
+ 			}
+ 		};
+ 
+@@ -689,6 +702,7 @@ public:
+ 				uint32_t use_separate_post_pass : 1;
+ 				uint32_t use_hdr_render_target : 1;
+ 				uint32_t use_ldr_render_target : 1;
++				uint32_t use_direct_srgb : 1;
+ 			};
+ 		};
+ 	};
+diff --git a/servers/rendering/renderer_rd/renderer_canvas_render_rd.cpp b/servers/rendering/renderer_rd/renderer_canvas_render_rd.cpp
+index fad67ae..0abbf52 100644
+--- a/servers/rendering/renderer_rd/renderer_canvas_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_canvas_render_rd.cpp
+@@ -2300,6 +2300,9 @@ void RendererCanvasRenderRD::_render_batch_items(RenderTarget p_to_render_target
+ 
+ 	Item *current_clip = nullptr;
+ 	state.current_batch_uniform_set = RID();
++	state.current_material_uniform_set = RID();
++	state.current_pipeline = RID();
++	state.current_index_array = RID();
+ 
+ 	for (uint32_t i = 0; i <= state.current_batch_index; i++) {
+ 		Batch *current_batch = &state.canvas_instance_batches[i];
+@@ -2320,17 +2323,25 @@ void RendererCanvasRenderRD::_render_batch_items(RenderTarget p_to_render_target
+ 
+ 		CanvasShaderData *shader_data = shader.default_version_data;
+ 		CanvasMaterialData *material_data = current_batch->material_data;
++		bool bound_material = false;
+ 		if (material_data) {
+ 			if (material_data->shader_data->version.is_valid() && material_data->shader_data->is_valid()) {
+ 				shader_data = material_data->shader_data;
+ 				// Update uniform set.
+ 				RID uniform_set = texture_storage->render_target_is_using_hdr(p_to_render_target.render_target) ? material_data->uniform_set : material_data->uniform_set_srgb;
+ 				if (uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(uniform_set)) { // Material may not have a uniform set.
+-					RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set, MATERIAL_UNIFORM_SET);
++					if (state.current_material_uniform_set != uniform_set) {
++						state.current_material_uniform_set = uniform_set;
++						RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set, MATERIAL_UNIFORM_SET);
++					}
+ 					material_data->set_as_used();
++					bound_material = true;
+ 				}
+ 			}
+ 		}
++		if (!bound_material) {
++			state.current_material_uniform_set = RID();
++		}
+ 
+ 		_render_batch(draw_list, shader_data, fb_format, p_lights, current_batch, r_render_info);
+ 	}
+@@ -3063,7 +3074,10 @@ void RendererCanvasRenderRD::_render_batch(RD::DrawListID p_draw_list, CanvasSha
+ 
+ 			pipeline_key.vertex_format_id = shader.quad_vertex_format_id;
+ 			pipeline = _get_pipeline_specialization_or_ubershader(p_shader_data, pipeline_key, push_constant);
+-			RD::get_singleton()->draw_list_bind_render_pipeline(p_draw_list, pipeline);
++			if (state.current_pipeline != pipeline) {
++				state.current_pipeline = pipeline;
++				RD::get_singleton()->draw_list_bind_render_pipeline(p_draw_list, pipeline);
++			}
+ 			if (p_batch->has_blend) {
+ 				RD::get_singleton()->draw_list_set_blend_constants(p_draw_list, p_batch->modulate);
+ 			}
+@@ -3072,7 +3086,10 @@ void RendererCanvasRenderRD::_render_batch(RD::DrawListID p_draw_list, CanvasSha
+ 			FixedVector<RID, 1> vb = { p_batch->instance_buffer };
+ 			FixedVector<uint64_t, 1> vo = { uint64_t(p_batch->start) * sizeof(InstanceData) };
+ 			RD::get_singleton()->draw_list_bind_vertex_buffers_format(p_draw_list, shader.quad_vertex_format_id, 1, vb, vo);
+-			RD::get_singleton()->draw_list_bind_index_array(p_draw_list, shader.quad_index_array);
++			if (state.current_index_array != shader.quad_index_array) {
++				state.current_index_array = shader.quad_index_array;
++				RD::get_singleton()->draw_list_bind_index_array(p_draw_list, shader.quad_index_array);
++			}
+ 			RD::get_singleton()->draw_list_draw(p_draw_list, true, p_batch->instance_count);
+ 
+ 			if (r_render_info) {
+@@ -3093,12 +3110,18 @@ void RendererCanvasRenderRD::_render_batch(RD::DrawListID p_draw_list, CanvasSha
+ 
+ 			pipeline_key.vertex_format_id = pb->vertex_format_id;
+ 			pipeline = _get_pipeline_specialization_or_ubershader(p_shader_data, pipeline_key, push_constant);
+-			RD::get_singleton()->draw_list_bind_render_pipeline(p_draw_list, pipeline);
++			if (state.current_pipeline != pipeline) {
++				state.current_pipeline = pipeline;
++				RD::get_singleton()->draw_list_bind_render_pipeline(p_draw_list, pipeline);
++			}
+ 
+ 			RD::get_singleton()->draw_list_set_push_constant(p_draw_list, &push_constant, sizeof(push_constant));
+ 			RD::get_singleton()->draw_list_bind_vertex_array(p_draw_list, pb->vertex_array);
+ 			if (pb->indices.is_valid()) {
+-				RD::get_singleton()->draw_list_bind_index_array(p_draw_list, pb->indices);
++				if (state.current_index_array != pb->indices) {
++					state.current_index_array = pb->indices;
++					RD::get_singleton()->draw_list_bind_index_array(p_draw_list, pb->indices);
++				}
+ 			}
+ 
+ 			RD::get_singleton()->draw_list_draw(p_draw_list, pb->indices.is_valid());
+@@ -3117,13 +3140,20 @@ void RendererCanvasRenderRD::_render_batch(RD::DrawListID p_draw_list, CanvasSha
+ 			PushConstant push_constant = p_batch->push_constant();
+ 			pipeline_key.vertex_format_id = shader.primitive_vertex_format_id;
+ 			pipeline = _get_pipeline_specialization_or_ubershader(p_shader_data, pipeline_key, push_constant);
+-			RD::get_singleton()->draw_list_bind_render_pipeline(p_draw_list, pipeline);
++			if (state.current_pipeline != pipeline) {
++				state.current_pipeline = pipeline;
++				RD::get_singleton()->draw_list_bind_render_pipeline(p_draw_list, pipeline);
++			}
+ 
+ 			RD::get_singleton()->draw_list_set_push_constant(p_draw_list, &push_constant, sizeof(push_constant));
+ 			FixedVector<RID, 1> vb = { p_batch->instance_buffer };
+ 			FixedVector<uint64_t, 1> vo = { uint64_t(p_batch->start) * sizeof(InstanceData) };
+ 			RD::get_singleton()->draw_list_bind_vertex_buffers_format(p_draw_list, shader.primitive_vertex_format_id, 1, vb, vo);
+-			RD::get_singleton()->draw_list_bind_index_array(p_draw_list, primitive_arrays.index_array[MIN(3u, primitive->point_count) - 1]);
++			RID prim_ia = primitive_arrays.index_array[MIN(3u, primitive->point_count) - 1];
++			if (state.current_index_array != prim_ia) {
++				state.current_index_array = prim_ia;
++				RD::get_singleton()->draw_list_bind_index_array(p_draw_list, prim_ia);
++			}
+ 			uint32_t instance_count = p_batch->instance_count;
+ 			RD::get_singleton()->draw_list_draw(p_draw_list, true, instance_count);
+ 
+@@ -3200,14 +3230,20 @@ void RendererCanvasRenderRD::_render_batch(RD::DrawListID p_draw_list, CanvasSha
+ 				pipeline_key.vertex_format_id = RD::INVALID_FORMAT_ID;
+ 
+ 				pipeline = _get_pipeline_specialization_or_ubershader(p_shader_data, pipeline_key, push_constant, mesh_instance, surface, j, &vertex_array);
+-				RD::get_singleton()->draw_list_bind_render_pipeline(p_draw_list, pipeline);
++				if (state.current_pipeline != pipeline) {
++					state.current_pipeline = pipeline;
++					RD::get_singleton()->draw_list_bind_render_pipeline(p_draw_list, pipeline);
++				}
+ 
+ 				RD::get_singleton()->draw_list_set_push_constant(p_draw_list, &push_constant, sizeof(push_constant));
+ 
+ 				RID index_array = mesh_storage->mesh_surface_get_index_array(surface, 0);
+ 
+ 				if (index_array.is_valid()) {
+-					RD::get_singleton()->draw_list_bind_index_array(p_draw_list, index_array);
++					if (state.current_index_array != index_array) {
++						state.current_index_array = index_array;
++						RD::get_singleton()->draw_list_bind_index_array(p_draw_list, index_array);
++					}
+ 				}
+ 
+ 				RD::get_singleton()->draw_list_bind_vertex_array(p_draw_list, vertex_array);
+diff --git a/servers/rendering/renderer_rd/renderer_canvas_render_rd.h b/servers/rendering/renderer_rd/renderer_canvas_render_rd.h
+index dbdddaf..bff5117 100644
+--- a/servers/rendering/renderer_rd/renderer_canvas_render_rd.h
++++ b/servers/rendering/renderer_rd/renderer_canvas_render_rd.h
+@@ -623,6 +623,9 @@ class RendererCanvasRenderRD : public RendererCanvasRender {
+ 
+ 		Vector<RD::Uniform> batch_texture_uniforms;
+ 		RID current_batch_uniform_set;
++		RID current_material_uniform_set;
++		RID current_pipeline;
++		RID current_index_array;
+ 
+ 		LightUniform *light_uniforms = nullptr;
+ 
+diff --git a/servers/rendering/renderer_rd/renderer_compositor_rd.cpp b/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
+index 06535cf..cb3f677 100644
+--- a/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
+@@ -35,7 +35,9 @@
+ #include "core/io/dir_access.h"
+ #include "core/os/os.h"
+ #include "servers/display/display_server.h"
++#ifndef FORWARD_CLUSTERED_DISABLED
+ #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
++#endif
+ #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
+ #include "servers/rendering/rendering_server_types.h"
+ 
+@@ -48,7 +50,24 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
+ 
+ 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(RD::get_singleton()->screen_get_framebuffer_format(p_screen));
+ 
+-	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin_for_screen(p_screen);
++	// Skip swapchain LOAD_OP_CLEAR when a single full-screen opaque BLIT_MODE_NORMAL quad overwrites every pixel.
++	bool skip_swapchain_clear = false;
++	if (p_amount == 1 && !p_render_targets[0].lens_distortion.apply && !p_render_targets[0].multi_view.use_layer &&
++			texture_storage->render_target_get_rd_texture(p_render_targets[0].render_target).is_valid()) {
++		Size2 screen_sz(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
++		const int rot_deg = -RD::get_singleton()->screen_get_pre_rotation_degrees(p_screen);
++		if (rot_deg % 180 != 0) {
++			SWAP(screen_sz.width, screen_sz.height);
++		}
++		const Rect2 &dst = p_render_targets[0].dst_rect;
++		if (dst.position.x <= 0.0f && dst.position.y <= 0.0f &&
++				(dst.position.x + dst.size.width) >= screen_sz.width &&
++				(dst.position.y + dst.size.height) >= screen_sz.height) {
++			skip_swapchain_clear = true;
++		}
++	}
++
++	RD::DrawListID draw_list = skip_swapchain_clear ? RD::get_singleton()->draw_list_begin_for_screen_no_clear(p_screen) : RD::get_singleton()->draw_list_begin_for_screen(p_screen);
+ 	ERR_FAIL_COND(draw_list == RD::INVALID_ID);
+ 
+ 	const RD::ColorSpace color_space = RD::get_singleton()->screen_get_color_space(p_screen);
+@@ -371,6 +390,14 @@ RendererCompositorRD::RendererCompositorRD() {
+ 	texture_storage->_tex_blit_shader_initialize();
+ 
+ 	String rendering_method = OS::get_singleton()->get_current_rendering_method();
++#ifdef FORWARD_CLUSTERED_DISABLED
++	if (rendering_method == "forward_plus") {
++		WARN_PRINT_ONCE("Forward+ (clustered) renderer is disabled in this build. Defaulting to Mobile renderer.");
++	} else if (rendering_method != "mobile") {
++		ERR_PRINT(vformat("Cannot instantiate RenderingDevice-based renderer with renderer type '%s'. Defaulting to Mobile renderer.", rendering_method));
++	}
++	scene = memnew(RendererSceneRenderImplementation::RenderForwardMobile());
++#else
+ 	uint64_t textures_per_stage = RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE);
+ 
+ 	if (rendering_method == "mobile" || textures_per_stage < 48) {
+@@ -385,6 +412,7 @@ RendererCompositorRD::RendererCompositorRD() {
+ 		ERR_PRINT(vformat("Cannot instantiate RenderingDevice-based renderer with renderer type '%s'. Defaulting to Forward+ renderer.", rendering_method));
+ 		scene = memnew(RendererSceneRenderImplementation::RenderForwardClustered());
+ 	}
++#endif
+ 
+ 	scene->init();
+ }
+diff --git a/servers/rendering/renderer_rd/shaders/SCsub b/servers/rendering/renderer_rd/shaders/SCsub
+index f1b6710..e33ac85 100644
+--- a/servers/rendering/renderer_rd/shaders/SCsub
++++ b/servers/rendering/renderer_rd/shaders/SCsub
+@@ -23,5 +23,6 @@ if "RD_GLSL" in env["BUILDERS"]:
+ 
+ SConscript("effects/SCsub")
+ SConscript("environment/SCsub")
+-SConscript("forward_clustered/SCsub")
++if not env["disable_forward_clustered"]:
++    SConscript("forward_clustered/SCsub")
+ SConscript("forward_mobile/SCsub")
+diff --git a/servers/rendering/renderer_rd/shaders/effects/SCsub b/servers/rendering/renderer_rd/shaders/effects/SCsub
+index e5517e5..0ade13d 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/SCsub
++++ b/servers/rendering/renderer_rd/shaders/effects/SCsub
+@@ -17,4 +17,5 @@ if "RD_GLSL" in env["BUILDERS"]:
+     for glsl_file in glsl_files:
+         env.RD_GLSL(glsl_file)
+ 
+-SConscript("fsr2/SCsub")
++if not env["disable_forward_clustered"]:
++    SConscript("fsr2/SCsub")
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+index 48ec434..96bca95 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+@@ -1956,9 +1956,12 @@ void LightStorage::set_max_reflection_probes(const uint32_t p_max_reflection_pro
+ }
+ 
+ void LightStorage::update_reflection_probe_buffer(RenderDataRD *p_render_data, const PagedArray<RID> &p_reflections, const Transform3D &p_camera_inverse_transform, RID p_environment) {
+-	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
+-
+ 	reflection_count = 0;
++	if (p_reflections.size() == 0) {
++		return;
++	}
++
++	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
+ 
+ 	for (uint32_t i = 0; i < (uint32_t)p_reflections.size(); i++) {
+ 		if (reflection_count == max_reflections) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+index d4906c9..52f7c88 100644
+--- a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+@@ -35,7 +35,9 @@
+ #include "core/io/resource_loader.h"
+ #include "core/math/projection.h"
+ #include "core/templates/local_vector.h"
++#ifndef FORWARD_CLUSTERED_DISABLED
+ #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
++#endif
+ #include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
+ #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+ #include "servers/rendering/storage/variant_converters.h"
+@@ -2623,10 +2625,12 @@ RSE::CullMode RendererRD::MaterialStorage::material_get_cull_mode(RID p_material
+ 	ERR_FAIL_NULL_V(material, RSE::CULL_MODE_DISABLED);
+ 	ERR_FAIL_NULL_V(material->shader, RSE::CULL_MODE_DISABLED);
+ 	if (material->shader->type == ShaderType::SHADER_TYPE_3D && material->shader->data) {
++#ifndef FORWARD_CLUSTERED_DISABLED
+ 		RendererSceneRenderImplementation::SceneShaderForwardClustered::ShaderData *sd_clustered = dynamic_cast<RendererSceneRenderImplementation::SceneShaderForwardClustered::ShaderData *>(material->shader->data);
+ 		if (sd_clustered) {
+ 			return (RSE::CullMode)sd_clustered->cull_mode;
+ 		}
++#endif
+ 
+ 		RendererSceneRenderImplementation::SceneShaderForwardMobile::ShaderData *sd_mobile = dynamic_cast<RendererSceneRenderImplementation::SceneShaderForwardMobile::ShaderData *>(material->shader->data);
+ 		if (sd_mobile) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index 610ab92..b1d39ee 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -182,8 +182,11 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
+ 	cleanup();
+ 
+ 	// Create our color buffer.
++	// Lazy-allocate RB_TEX_COLOR when Forward Mobile direct-to-sRGB bypass can render directly into rt->color_srgb (saves ~8.3 MB VRAM at 1080p).
+ 	const bool resolve_target = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
+-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, can_be_storage));
++	if (can_be_storage || resolve_target || force_hdr || view_count > 1 || internal_size != target_size || use_debanding) {
++		create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, can_be_storage));
++	}
+ 
+ 	// TODO: Detect when it is safe to use RD::TEXTURE_USAGE_TRANSIENT_BIT for RB_TEX_DEPTH, RB_TEX_COLOR_MSAA and/or RB_TEX_DEPTH_MSAA.
+ 	// (it means we cannot sample from it, we cannot copy from/to it) to save VRAM (and maybe performance too).
+@@ -212,6 +215,13 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
+ 	}
+ }
+ 
++void RenderSceneBuffersRD::ensure_internal_texture() {
++	if (!has_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR)) {
++		const bool resolve_target = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
++		create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, can_be_storage));
++	}
++}
++
+ void RenderSceneBuffersRD::configure_for_reflections(const Size2i p_reflection_size) {
+ 	// For now our render buffers for reflections are only used for effects/environment (Sky/Fog/Etc)
+ 	// Possibly at some point move our entire reflection atlas buffer management into this class
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index cae09e1..a02c36b 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -251,16 +251,22 @@ public:
+ 
+ 	// For our internal textures we provide some easy access methods.
+ 
++	void ensure_internal_texture();
+ 	_FORCE_INLINE_ bool has_internal_texture() const {
+ 		return has_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR);
+ 	}
+ 	_FORCE_INLINE_ RID get_internal_texture() const {
++		if (!has_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR)) {
++			const_cast<RenderSceneBuffersRD *>(this)->ensure_internal_texture();
++		}
+ 		return get_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR);
+ 	}
+ 	_FORCE_INLINE_ RID get_internal_texture(const uint32_t p_layer) {
++		ensure_internal_texture();
+ 		return get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_COLOR, p_layer, 0);
+ 	}
+ 	_FORCE_INLINE_ RID get_internal_texture_reactive(const uint32_t p_layer) {
++		ensure_internal_texture();
+ 		RD::TextureView alpha_only_view;
+ 		alpha_only_view.swizzle_r = RD::TEXTURE_SWIZZLE_A;
+ 		alpha_only_view.swizzle_g = RD::TEXTURE_SWIZZLE_A;
+diff --git a/servers/rendering/renderer_rd/storage_rd/texture_storage.cpp b/servers/rendering/renderer_rd/storage_rd/texture_storage.cpp
+index c22f96e..b403fa9 100644
+--- a/servers/rendering/renderer_rd/storage_rd/texture_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/texture_storage.cpp
+@@ -4029,16 +4029,18 @@ void TextureStorage::set_max_decals(const uint32_t p_max_decals) {
+ }
+ 
+ void TextureStorage::update_decal_buffer(const PagedArray<RID> &p_decals, const Transform3D &p_camera_xform) {
++	decal_count = 0;
++	uint32_t decals_size = p_decals.size();
++	if (decals_size == 0) {
++		return;
++	}
++
+ 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
+ 
+ 	Transform3D uv_xform;
+ 	uv_xform.basis.scale(Vector3(2.0, 1.0, 2.0));
+ 	uv_xform.origin = Vector3(-1.0, 0.0, -1.0);
+ 
+-	uint32_t decals_size = p_decals.size();
+-
+-	decal_count = 0;
+-
+ 	for (uint32_t i = 0; i < decals_size; i++) {
+ 		if (decal_count == max_decals) {
+ 			break;
+@@ -4253,6 +4255,7 @@ void TextureStorage::_clear_render_target(RenderTarget *rt) {
+ 	_render_target_clear_sdf(rt);
+ 
+ 	rt->color = RID();
++	rt->color_srgb = RID(); // automatically freed with rt->color.
+ 	rt->color_multisample = RID();
+ 	if (rt->texture.is_valid()) {
+ 		Texture *tex = get_texture(rt->texture);
+@@ -4719,6 +4722,23 @@ RID TextureStorage::render_target_get_rd_texture(RID p_render_target) {
+ 	}
+ }
+ 
++RID TextureStorage::render_target_get_rd_texture_srgb(RID p_render_target) {
++	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
++	ERR_FAIL_NULL_V(rt, RID());
++
++	if (rt->overridden.color.is_valid() || rt->color.is_null() || rt->color_format_srgb == RD::DATA_FORMAT_MAX || rt->color_format_srgb == rt->color_format) {
++		return RID();
++	}
++
++	if (rt->color_srgb.is_null()) {
++		RD::TextureView view;
++		view.format_override = rt->color_format_srgb;
++		rt->color_srgb = RD::get_singleton()->texture_create_shared(view, rt->color);
++	}
++
++	return rt->color_srgb;
++}
++
+ RID TextureStorage::render_target_get_rd_texture_slice(RID p_render_target, uint32_t p_layer) {
+ 	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+ 	ERR_FAIL_NULL_V(rt, RID());
+@@ -5294,7 +5314,12 @@ uint32_t TextureStorage::render_target_get_color_usage_bits(bool p_msaa) {
+ 	if (p_msaa) {
+ 		return RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+ 	} else {
+-		// FIXME: Storage bit should only be requested when FSR is required.
+-		return RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
++		// Gate STORAGE_BIT off when the renderer does not use storage images on render buffers (e.g. Forward Mobile),
++		// re-enabling Intel CCS / AMD DCC lossless framebuffer compression on rt->color.
++		uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
++		if (RendererSceneRenderRD::get_singleton() == nullptr || RendererSceneRenderRD::get_singleton()->_render_buffers_can_be_storage()) {
++			usage |= RD::TEXTURE_USAGE_STORAGE_BIT;
++		}
++		return usage;
+ 	}
+ }
+diff --git a/servers/rendering/renderer_rd/storage_rd/texture_storage.h b/servers/rendering/renderer_rd/storage_rd/texture_storage.h
+index d9e577d..8a781b6 100644
+--- a/servers/rendering/renderer_rd/storage_rd/texture_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/texture_storage.h
+@@ -402,6 +402,7 @@ private:
+ 		Size2i size;
+ 		uint32_t view_count;
+ 		RID color;
++		RID color_srgb; // Identity-swizzle sRGB view of color for direct LDR rendering.
+ 		Vector<RID> color_slices;
+ 		RID color_multisample; // Needed when 2D MSAA is enabled.
+ 
+@@ -920,6 +921,7 @@ public:
+ 
+ 	RID render_target_get_rd_framebuffer(RID p_render_target);
+ 	RID render_target_get_rd_texture(RID p_render_target);
++	RID render_target_get_rd_texture_srgb(RID p_render_target);
+ 	RID render_target_get_rd_texture_slice(RID p_render_target, uint32_t p_layer);
+ 	RID render_target_get_rd_texture_msaa(RID p_render_target);
+ 	RID render_target_get_rd_backbuffer(RID p_render_target);
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index 26a7879..7b76ae6 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -3357,34 +3357,38 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 	{
+ 		cull.shadow_count = 0;
+ 
+-		Vector<Instance *> lights_with_shadow;
++		if (scenario->directional_lights.is_empty()) {
++			RSG::light_storage->set_directional_shadow_count(0);
++		} else {
++			Vector<Instance *> lights_with_shadow;
+ 
+-		for (Instance *E : scenario->directional_lights) {
+-			if (!E->visible || !(E->layer_mask & p_visible_layers)) {
+-				continue;
+-			}
++			for (Instance *E : scenario->directional_lights) {
++				if (!E->visible || !(E->layer_mask & p_visible_layers)) {
++					continue;
++				}
+ 
+-			if (directional_lights.size() >= RendererSceneRender::MAX_DIRECTIONAL_LIGHTS) {
+-				break;
+-			}
++				if (directional_lights.size() >= RendererSceneRender::MAX_DIRECTIONAL_LIGHTS) {
++					break;
++				}
+ 
+-			InstanceLightData *light = static_cast<InstanceLightData *>(E->base_data);
++				InstanceLightData *light = static_cast<InstanceLightData *>(E->base_data);
+ 
+-			//check shadow..
++				//check shadow..
+ 
+-			if (light) {
+-				if (p_using_shadows && p_shadow_atlas.is_valid() && RSG::light_storage->light_has_shadow(E->base) && !(RSG::light_storage->light_get_type(E->base) == RSE::LIGHT_DIRECTIONAL && RSG::light_storage->light_directional_get_sky_mode(E->base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY)) {
+-					lights_with_shadow.push_back(E);
++				if (light) {
++					if (p_using_shadows && p_shadow_atlas.is_valid() && RSG::light_storage->light_has_shadow(E->base) && !(RSG::light_storage->light_get_type(E->base) == RSE::LIGHT_DIRECTIONAL && RSG::light_storage->light_directional_get_sky_mode(E->base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY)) {
++						lights_with_shadow.push_back(E);
++					}
++					//add to list
++					directional_lights.push_back(light->instance);
+ 				}
+-				//add to list
+-				directional_lights.push_back(light->instance);
+ 			}
+-		}
+ 
+-		RSG::light_storage->set_directional_shadow_count(lights_with_shadow.size());
++			RSG::light_storage->set_directional_shadow_count(lights_with_shadow.size());
+ 
+-		for (int i = 0; i < lights_with_shadow.size(); i++) {
+-			_light_instance_setup_directional_shadow(i, lights_with_shadow[i], p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect);
++			for (int i = 0; i < lights_with_shadow.size(); i++) {
++				_light_instance_setup_directional_shadow(i, lights_with_shadow[i], p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect);
++			}
+ 		}
+ 	}
+ 
+@@ -3473,7 +3477,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 
+ 	max_shadows_used = 0;
+ 
+-	if (p_using_shadows) { //setup shadow maps
++	if (p_using_shadows && (cull.shadow_count > 0 || scene_cull_result.lights.size() > 0)) { //setup shadow maps
+ 
+ 		// Directional Shadows
+ 
+diff --git a/servers/rendering/rendering_device.cpp b/servers/rendering/rendering_device.cpp
+index 7574038..87f1b03 100644
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -5543,6 +5543,38 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayS
+ 	return int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT;
+ }
+ 
++RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen_no_clear(DisplayServerEnums::WindowID p_screen) {
++	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
++
++	ERR_FAIL_COND_V_MSG(draw_list.active, INVALID_ID, "Only one draw list can be active at the same time.");
++	ERR_FAIL_COND_V_MSG(compute_list.active, INVALID_ID, "Only one draw/compute list can be active at the same time.");
++	ERR_FAIL_COND_V_MSG(raytracing_list.active, INVALID_ID, "Only one draw/raytracing list can be active at the same time.");
++
++	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
++	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator sc_it = screen_swap_chains.find(p_screen);
++	HashMap<DisplayServerEnums::WindowID, RDD::FramebufferID>::ConstIterator fb_it = screen_framebuffers.find(p_screen);
++	ERR_FAIL_COND_V_MSG(surface == 0, 0, "A surface was not created for the screen.");
++	ERR_FAIL_COND_V_MSG(sc_it == screen_swap_chains.end(), INVALID_ID, "Screen was never prepared.");
++	ERR_FAIL_COND_V_MSG(fb_it == screen_framebuffers.end(), INVALID_ID, "Framebuffer was never prepared.");
++
++	Rect2i viewport = Rect2i(0, 0, context->surface_get_width(surface), context->surface_get_height(surface));
++
++	_draw_list_start(viewport);
++#ifdef DEBUG_ENABLED
++	draw_list_framebuffer_format = screen_get_framebuffer_format(p_screen);
++#endif
++	draw_list_subpass_count = 1;
++
++	RDD::RenderPassClearValue dummy_clear;
++	RDD::RenderPassID render_pass = driver->swap_chain_get_render_pass_no_clear(sc_it->value);
++	draw_graph.add_draw_list_begin(render_pass, fb_it->value, viewport, RDG::ATTACHMENT_OPERATION_IGNORE, dummy_clear, RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, RDD::BreadcrumbMarker::BLIT_PASS, split_swapchain_into_its_own_cmd_buffer);
++
++	draw_graph.add_draw_list_set_viewport(viewport);
++	draw_graph.add_draw_list_set_scissor(viewport);
++
++	return int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT;
++}
++
+ RenderingDevice::DrawListID RenderingDevice::_draw_list_begin_bind(RID p_framebuffer, BitField<DrawFlags> p_draw_flags, const Vector<Color> &p_clear_color_values, float p_clear_depth_value, uint32_t p_clear_stencil_value, const Rect2 &p_region, uint32_t p_breadcrumb) {
+ 	return draw_list_begin(p_framebuffer, p_draw_flags, p_clear_color_values, p_clear_depth_value, p_clear_stencil_value, p_region, p_breadcrumb);
+ }
+@@ -5783,6 +5815,10 @@ void RenderingDevice::draw_list_bind_uniform_set(DrawListID p_list, RID p_unifor
+ 
+ 	ERR_FAIL_COND(!draw_list.active);
+ 
++	if (p_index < MAX_UNIFORM_SETS && p_uniform_set.is_valid() && draw_list.state.sets[p_index].uniform_set == p_uniform_set) {
++		return; // Already set.
++	}
++
+ 	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
+ 	ERR_FAIL_NULL(uniform_set);
+ 
+diff --git a/servers/rendering/rendering_device.h b/servers/rendering/rendering_device.h
+index 38c4b14..a1aa7fb 100644
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -1539,6 +1539,7 @@ public:
+ 	 * @param p_clear_color Must use linear encoding when HDR 2D is active.
+ 	 */
+ 	DrawListID draw_list_begin_for_screen(DisplayServerEnums::WindowID p_screen = 0, const Color &p_clear_color = Color());
++	DrawListID draw_list_begin_for_screen_no_clear(DisplayServerEnums::WindowID p_screen = 0);
+ 	/**
+ 	 * @param p_clear_color_values Color values must use linear encoding when HDR 2D is active.
+ 	 */
+diff --git a/servers/rendering/rendering_device_driver.h b/servers/rendering/rendering_device_driver.h
+index 103bd99..d35fbdd 100644
+--- a/servers/rendering/rendering_device_driver.h
++++ b/servers/rendering/rendering_device_driver.h
+@@ -474,6 +474,7 @@ public:
+ 
+ 	// Retrieve the render pass that can be used to draw on the swap chain's framebuffers.
+ 	virtual RenderPassID swap_chain_get_render_pass(SwapChainID p_swap_chain) = 0;
++	virtual RenderPassID swap_chain_get_render_pass_no_clear(SwapChainID p_swap_chain) { return swap_chain_get_render_pass(p_swap_chain); }
+ 
+ 	// Retrieve the rotation in degrees to apply as a pre-transform. Usually 0 on PC. May be 0, 90, 180 & 270 on Android.
+ 	virtual int swap_chain_get_pre_rotation_degrees(SwapChainID p_swap_chain) { return 0; }
