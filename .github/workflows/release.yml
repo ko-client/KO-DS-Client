@@ -183,9 +183,15 @@ jobs:
           if (Test-Path -Path 'build\D3D12Core.dll') {
             Copy-Item -Path 'build\D3D12Core.dll' -Destination $stage -Force
           }
-          if (Test-Path -Path $zipPath) { Remove-Item -Path $zipPath -Force }
-          & 7z a -tzip -mx=9 $zipPath $stage
-          if ($LASTEXITCODE -ne 0) { throw "7z packaging failed with exit code $LASTEXITCODE" }
+          $zipFull = Join-Path (Resolve-Path 'build').Path 'KO-Client.zip'
+          if (Test-Path -Path $zipFull) { Remove-Item -Path $zipFull -Force }
+          Push-Location 'build\stage'
+          try {
+            & 7z a -tzip -mx=9 $zipFull 'KO-Client'
+            if ($LASTEXITCODE -ne 0) { throw "7z packaging failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
           Get-FileHash -Path $zipPath -Algorithm SHA256
 
       - name: Upload artifact
