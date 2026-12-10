@@ -13,9 +13,9 @@ const STATUS_FONT_SIZE := 32
 const ERROR_FONT_SIZE := 24
 const SPINNER_SPEED := 4.8
 const MAX_EXTRACT_DOTS := 3
+const GAME_SCENE_PATH := "res://main.tscn"
 const NATIVE_EXTENSION_PATH := "res://native/ko_native/ko_native.gdextension"
 const GAME_THEME_PATH := "res://ui/theme/deadshot_theme.tres"
-const OFFLINE_LAUNCH_DELAY_SEC := 0.6
 
 @onready var _version_label: Label = %VersionLabel
 @onready var _error_icon: TextureRect = %ErrorIcon
@@ -39,6 +39,8 @@ var _last_status_message := ""
 var _last_status_variation: StringName = &""
 var _prev_max_fps := 0
 var _prev_low_processor_mode := false
+var _power_profile_applied := false
+var _loading_scene := false
 
 
 func _ready() -> void:
@@ -50,7 +52,7 @@ func _ready() -> void:
 	_footer_label.text = _format_footer(running_version)
 
 	if OS.has_feature("editor"):
-		set_process(false)
+		_set_spinner_active(false)
 		_enter_game.call_deferred()
 		return
 
@@ -60,14 +62,14 @@ func _ready() -> void:
 	_footer_label.text = _format_footer(_display_version)
 
 	_connect_signals()
-	var telemetry := _telemetry()
-	if telemetry != null:
-		telemetry.watch(_updater)
 	_updater.start_check()
 
 
 func _process(delta: float) -> void:
-	_spinner.offset_transform_rotation = fmod(_spinner.offset_transform_rotation + delta * SPINNER_SPEED, TAU)
+	if _spinner.visible:
+		_spinner.offset_transform_rotation = fmod(_spinner.offset_transform_rotation + delta * SPINNER_SPEED, TAU)
+	if _loading_scene:
+		_poll_scene_load()
 
 
 func _connect_signals() -> void:
@@ -87,19 +89,21 @@ func _connect_signals() -> void:
 
 
 func _apply_boot_power_profile() -> void:
-	if DisplayServer.get_name() == "headless":
+	if DisplayServer.get_name() == "headless" or _power_profile_applied:
 		return
 	_prev_max_fps = Engine.max_fps
 	_prev_low_processor_mode = OS.low_processor_usage_mode
 	Engine.max_fps = BOOT_MAX_FPS
 	OS.low_processor_usage_mode = true
+	_power_profile_applied = true
 
 
 func _restore_power_profile() -> void:
-	if DisplayServer.get_name() == "headless":
+	if DisplayServer.get_name() == "headless" or not _power_profile_applied:
 		return
 	Engine.max_fps = _prev_max_fps
 	OS.low_processor_usage_mode = _prev_low_processor_mode
+	_power_profile_applied = false
 
 
 func _try_software_renderer_fallback() -> bool:
@@ -114,9 +118,6 @@ func _try_software_renderer_fallback() -> bool:
 	)
 	if not is_software:
 		return false
-	var telemetry := _telemetry()
-	if telemetry != null:
-		telemetry.event("renderer_fallback", {"adapter": adapter})
 	OS.set_restart_on_exit(true, PackedStringArray(["--rendering-method", "gl_compatibility"]))
 	get_tree().quit(0)
 	return true
@@ -186,6 +187,7 @@ func _on_update_completed(needs_restart: bool, version: String) -> void:
 		get_tree().quit(0)
 		return
 
+	_restore_power_profile()
 	_show_status("Starting game...")
 	_detail_label.text = ""
 	_footer_label.text = _format_footer(version)
@@ -195,14 +197,16 @@ func _on_update_completed(needs_restart: bool, version: String) -> void:
 func _on_offline_ready(version: String) -> void:
 	_extract_timer.stop()
 	_progress_block.visible = false
+	_restore_power_profile()
 	_show_status("Starting in offline mode...")
 	_footer_label.text = _format_footer(version)
 	_progress_bar.value = 100.0
-	get_tree().create_timer(OFFLINE_LAUNCH_DELAY_SEC).timeout.connect(_enter_game)
+	_enter_game.call_deferred()
 
 
 func _on_update_failed(message: String, can_offline: bool) -> void:
 	_extract_timer.stop()
+	_loading_scene = false
 	_set_spinner_active(false)
 	_error_icon.visible = true
 	_progress_block.visible = false
@@ -215,20 +219,48 @@ func _on_update_failed(message: String, can_offline: bool) -> void:
 
 
 func _enter_game() -> void:
+	if _loading_scene:
+		return
 	if not OS.has_feature("editor"):
 		_restore_power_profile()
 		if not _updater.mount_local_packs():
-			push_error("[KO-Updater] Failed to mount data/game.pck")
+			push_error("[KO-Updater] Failed to mount local packs")
 			_on_update_failed("Game files are missing or corrupted. Please click Retry.", false)
 			return
 		_load_native_extension()
 		_reload_game_theme()
-	var telemetry := _telemetry()
-	if telemetry != null:
-		telemetry.event("game_enter")
-	var err := get_tree().change_scene_to_file("res://main.tscn")
+
+	var err := ResourceLoader.load_threaded_request(GAME_SCENE_PATH, "PackedScene")
 	if err != OK:
-		push_error("[KO-Updater] Failed to start game scene (err %d)" % err)
+		push_error("[KO-Updater] Failed to start game scene load (err %d)" % err)
+		_on_update_failed("Could not start game. Please try again.", false)
+		return
+	_loading_scene = true
+	_set_spinner_active(true)
+
+
+func _poll_scene_load() -> void:
+	var status := ResourceLoader.load_threaded_get_status(GAME_SCENE_PATH)
+	if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+		return
+
+	_loading_scene = false
+	_update_process_state()
+
+	if status != ResourceLoader.THREAD_LOAD_LOADED:
+		push_error("[KO-Updater] Threaded game scene load failed (status %d)" % status)
+		_on_update_failed("Could not start game. Please try again.", false)
+		return
+
+	var packed := ResourceLoader.load_threaded_get(GAME_SCENE_PATH) as PackedScene
+	if packed == null:
+		push_error("[KO-Updater] Loaded game scene is null")
+		_on_update_failed("Could not start game. Please try again.", false)
+		return
+
+	var err := get_tree().change_scene_to_packed(packed)
+	if err != OK:
+		push_error("[KO-Updater] Failed to switch to game scene (err %d)" % err)
 		_on_update_failed("Could not start game. Please try again.", false)
 
 
@@ -256,7 +288,11 @@ func _reload_game_theme() -> void:
 
 func _set_spinner_active(active: bool) -> void:
 	_spinner.visible = active
-	set_process(active)
+	_update_process_state()
+
+
+func _update_process_state() -> void:
+	set_process(_spinner.visible or _loading_scene)
 
 
 func _show_status(message: String) -> void:
@@ -288,7 +324,3 @@ func _apply_status(message: String, variation: StringName, font_size: int) -> vo
 func _format_footer(version: String = "") -> String:
 	var resolved := version if not version.is_empty() else _display_version
 	return ("KO Client v" + resolved) if not resolved.is_empty() else ""
-
-
-func _telemetry() -> Node:
-	return get_node_or_null("/root/Telemetry")

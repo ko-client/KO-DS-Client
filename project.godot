@@ -11,7 +11,7 @@ config_version=5
 [application]
 
 config/name="KO Client - DEADSHOT.io"
-config/version="1.0.2"
+config/version="1.0.3"
 run/main_scene="res://boot/boot.tscn"
 config/features=PackedStringArray("4.7", "Mobile")
 boot_splash/bg_color=Color(0.055, 0.06, 0.075, 1)
@@ -24,10 +24,6 @@ config/windows_native_icon="res://ui/assets/icons/ko_client_icon.ico"
 
 driver/output_latency=20
 buses/channel_disable_time=0.5
-
-[autoload]
-
-Telemetry="*res://boot/telemetry.gd"
 
 [display]
 
@@ -57,7 +53,7 @@ common/enable_object_picking=false
 rendering_device/driver.windows="d3d12"
 rendering_device/vulkan/max_descriptors_per_pool=256
 renderer/rendering_method="mobile"
-textures/default_filters/use_nearest_mipmap_filter=true
+textures/default_filters/use_nearest_mipmap_filter=false
 lights_and_shadows/directional_shadow/size=256
 lights_and_shadows/directional_shadow/soft_shadow_filter_quality=0
 gl_compatibility/item_buffer_size=4096

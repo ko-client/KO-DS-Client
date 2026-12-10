@@ -7,10 +7,21 @@ const ZIP_MAGIC := "PK"
 const MIN_PCK_BYTES := 1024
 const MIN_ZIP_BYTES := 4
 
+const TEMP_SUFFIXES: Array[String] = [".download", ".tmp", ".bak"]
+
 const ERR_INTERRUPTED := "Update file was interrupted. Please try Retry."
 const ERR_DISK_WRITE := "Couldn't save the update. Check free disk space and try Retry."
 const ERR_FILE_LOCKED := "Please close any other KO Client window and click Retry."
 const ERR_INSTALL_FAILED := "Couldn't finish installing the update. Please try Retry."
+
+
+class DllReplaceResult extends RefCounted:
+	var error_message := ""
+	var requires_restart := false
+
+	var is_ok: bool:
+		get:
+			return error_message.is_empty()
 
 
 class ExtractResult extends RefCounted:
@@ -59,11 +70,14 @@ static func read_json_file(path: String) -> Dictionary:
 
 
 static func write_json_file(path: String, data: Dictionary) -> void:
-	var file := FileAccess.open(path, FileAccess.WRITE)
+	var tmp_path := path + ".tmp"
+	var file := FileAccess.open(tmp_path, FileAccess.WRITE)
 	if file == null:
 		return
 	file.store_string(JSON.stringify(data, "\t"))
 	file.close()
+	if not replace_file(tmp_path, path).is_empty():
+		remove_if_exists(tmp_path)
 
 
 static func file_size(path: String) -> int:
@@ -93,6 +107,27 @@ static func remove_old_dll_backups(dir_path: String) -> void:
 	dir.list_dir_end()
 
 
+static func cleanup_temp_files(dir_path: String) -> void:
+	var dir := DirAccess.open(dir_path)
+	if dir == null:
+		return
+	dir.list_dir_begin()
+	var file_name := dir.get_next()
+	while not file_name.is_empty():
+		if not dir.current_is_dir() and _has_temp_suffix(file_name):
+			remove_if_exists(dir_path.path_join(file_name))
+		file_name = dir.get_next()
+	dir.list_dir_end()
+
+
+static func _has_temp_suffix(file_name: String) -> bool:
+	var lower := file_name.to_lower()
+	for suffix in TEMP_SUFFIXES:
+		if lower.ends_with(suffix):
+			return true
+	return false
+
+
 static func is_zip_file(path: String) -> bool:
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null or file.get_length() < MIN_ZIP_BYTES:
@@ -120,25 +155,41 @@ static func extract_main_pack_from_zip(zip_path: String, out_pck_path: String) -
 
 
 static func replace_file(staged_path: String, target_path: String) -> String:
-	if FileAccess.file_exists(target_path) and DirAccess.remove_absolute(target_path) != OK:
-		return ERR_FILE_LOCKED
-	if DirAccess.rename_absolute(staged_path, target_path) != OK:
-		return ERR_INSTALL_FAILED
-	return ""
-
-
-static func replace_file_with_backup(staged_path: String, target_path: String) -> String:
 	if not FileAccess.file_exists(target_path):
-		return replace_file(staged_path, target_path)
+		if DirAccess.rename_absolute(staged_path, target_path) != OK:
+			return ERR_INSTALL_FAILED
+		return ""
 
-	var backup_path := target_path + ".old"
+	var backup_path := target_path + ".bak"
 	remove_if_exists(backup_path)
 	if DirAccess.rename_absolute(target_path, backup_path) != OK:
 		return ERR_FILE_LOCKED
 	if DirAccess.rename_absolute(staged_path, target_path) != OK:
 		DirAccess.rename_absolute(backup_path, target_path)
 		return ERR_INSTALL_FAILED
+	remove_if_exists(backup_path)
 	return ""
+
+
+static func replace_dll(staged_path: String, target_path: String) -> DllReplaceResult:
+	var result := DllReplaceResult.new()
+	if not FileAccess.file_exists(target_path):
+		if DirAccess.rename_absolute(staged_path, target_path) != OK:
+			result.error_message = ERR_INSTALL_FAILED
+		return result
+
+	var backup_path := target_path + ".old"
+	remove_if_exists(backup_path)
+	if DirAccess.rename_absolute(target_path, backup_path) != OK:
+		result.error_message = ERR_FILE_LOCKED
+		return result
+	if DirAccess.rename_absolute(staged_path, target_path) != OK:
+		DirAccess.rename_absolute(backup_path, target_path)
+		result.error_message = ERR_INSTALL_FAILED
+		return result
+	if DirAccess.remove_absolute(backup_path) != OK:
+		result.requires_restart = true
+	return result
 
 
 static func mount_data_packs(base_dir: String) -> bool:
@@ -169,7 +220,9 @@ static func mount_data_packs(base_dir: String) -> bool:
 
 	pack_files.sort()
 	for file_name in pack_files:
-		ProjectSettings.load_resource_pack(data_dir.path_join(file_name), false)
+		if not ProjectSettings.load_resource_pack(data_dir.path_join(file_name), false):
+			push_error("[KO-Updater] Failed to mount data/%s" % file_name)
+			return false
 	return true
 
 
