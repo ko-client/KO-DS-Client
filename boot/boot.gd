@@ -44,6 +44,8 @@ var _loading_scene := false
 
 
 func _ready() -> void:
+	if get_viewport() != null:
+		get_viewport().oversampling_override = 1.0
 	if _try_software_renderer_fallback():
 		return
 
